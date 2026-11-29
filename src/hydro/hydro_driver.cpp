@@ -583,8 +583,13 @@ TaskCollection HydroDriver::MakeTaskCollection(BlockList_t &blocks, int stage) {
     TaskID update_dep = set_flx;
 
     if (hydro_pkg->Param<bool>("ct_fofc_diagnostics")) {
+      auto test_flags = tl.AddTask(
+          set_flx, Hydro::CTMHD::TestCTTroubledFlags, mu0.get(), stage);
+      auto reset_flags = tl.AddTask(
+          test_flags, Hydro::CTMHD::ResetCTTroubledFlags, mu0.get());
+
       update_dep = tl.AddTask(
-          set_flx, Hydro::CTMHD::FirstOrderFluxCorrectCT,
+          reset_flags, Hydro::CTMHD::FirstOrderFluxCorrectCT,
           mu0.get(), mu1.get(),
           integrator->gam0[stage - 1],
           integrator->gam1[stage - 1],

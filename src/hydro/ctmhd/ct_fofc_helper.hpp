@@ -129,6 +129,15 @@ bool IsCTStateAdmissible(const parthenon::Real *state) {
     return true;
 }
 
+// Return whether this trial is inadmissible, not whether the persistent flag is
+// already set. Only the stage reset may clear a flag; admissible rechecks leave it.
+KOKKOS_INLINE_FUNCTION
+bool MarkCTTroubledState(const parthenon::Real *state, parthenon::Real &flag) {
+  const bool bad = !IsCTStateAdmissible(state);
+  if (bad) flag = 1.0;
+  return bad;
+}
+
 } // namespace Hydro::CTMHD
 
 #endif // HYDRO_CTMHD_CT_FOFC_HELPER_HPP_

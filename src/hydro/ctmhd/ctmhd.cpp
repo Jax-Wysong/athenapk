@@ -260,11 +260,150 @@ void center_Mag_Field(MeshData<Real> *md) {
       });
 }
 
+TaskStatus ResetCTTroubledFlags(MeshData<Real> *md)
+{
+  auto troubled_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+
+
+
+  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::entire);
+  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::entire);
+  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::entire);
+
+
+
+
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "Reset CT troubled flags", parthenon::DevExecSpace(), 0,
+      troubled_pack.GetDim(5) - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+
+        troubled_pack(b, 0, k, j, i) = 0.0;
+      });
+
+  return TaskStatus::complete;
+
+}
+
+TaskStatus TestCTTroubledFlags(MeshData<Real> *md, const int stage) {
+  auto flags = md->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+  const auto ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  const auto jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  const auto kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+  const auto ie = md->GetBlockData(0)->GetBoundsI(IndexDomain::entire);
+  const auto je = md->GetBlockData(0)->GetBoundsJ(IndexDomain::entire);
+  const auto ke = md->GetBlockData(0)->GetBoundsK(IndexDomain::entire);
+  const int nx = ib.e - ib.s + 1;
+  const int ny = jb.e - jb.s + 1;
+  const int nz = kb.e - kb.s + 1;
+  const int nblocks = flags.GetDim(5);
+  const std::int64_t cells = static_cast<std::int64_t>(nblocks) * nx * ny * nz;
+  PARTHENON_REQUIRE(cells >= 4,
+                    "CT flag self-test requires at least four interior cells.");
+  const Real nan_value = std::numeric_limits<Real>::quiet_NaN();
+
+  // Check all allocated logical cells, including ghosts. mode=0 expects all zero;
+  // mode=1 expects the initial bad-cell pattern; mode=2 expects all interiors set.
+  // Ghost flags must remain zero after the initial reset in every marking phase.
+  auto count_mismatches = [&](const int mode) {
+    std::int64_t mismatches = 0;
+    Kokkos::parallel_reduce(
+        "CheckCTTroubledFlags",
+        Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<4>>(
+            {0, ke.s, je.s, ie.s}, {nblocks, ke.e + 1, je.e + 1, ie.e + 1}),
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i,
+                      std::int64_t &bad) {
+          const bool interior = i >= ib.s && i <= ib.e && j >= jb.s && j <= jb.e &&
+                                k >= kb.s && k <= kb.e;
+          Real expected = 0.0;
+          if (interior) {
+            const std::int64_t cell = i - ib.s + static_cast<std::int64_t>(nx) *
+                (j - jb.s + static_cast<std::int64_t>(ny) * (k - kb.s + nz * b));
+            if (mode == 2 || (mode == 1 && cell % 4 != 0)) expected = 1.0;
+          }
+          if (!Kokkos::isfinite(flags(b, 0, k, j, i)) ||
+              flags(b, 0, k, j, i) != expected) ++bad;
+        },
+        Kokkos::Sum<std::int64_t>(mismatches));
+    return mismatches;
+  };
+
+  // Poison the whole flag workspace so an incomplete reset cannot silently pass.
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "SeedCTTroubledFlags", parthenon::DevExecSpace(),
+      0, nblocks - 1, ke.s, ke.e, je.s, je.e, ie.s, ie.e,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        flags(b, 0, k, j, i) = 7.0;
+      });
+  Kokkos::fence();
+  ResetCTTroubledFlags(md);
+  Kokkos::fence();
+  const auto reset_mismatches = count_mismatches(0);
+
+  // Synthetic states are thread-local arrays, never simulation cons/prim. The
+  // same marking helper is used below in the real coupled-trial detector.
+  auto mark_synthetic_states = [&](const int phase) {
+    std::int64_t classification_mismatches = 0;
+    Kokkos::parallel_reduce(
+        "MarkSyntheticCTTroubledStates",
+        Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<4>>(
+            {0, kb.s, jb.s, ib.s}, {nblocks, kb.e + 1, jb.e + 1, ib.e + 1}),
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i,
+                      std::int64_t &bad) {
+          const std::int64_t cell = i - ib.s + static_cast<std::int64_t>(nx) *
+              (j - jb.s + static_cast<std::int64_t>(ny) * (k - kb.s + nz * b));
+          const int variant = cell % 4;
+          Real state[IB3 + 1] = {};
+          state[IDN] = 1.0;
+          state[IEN] = 3.0;
+          state[IB1] = 1.0;
+          if (phase == 0) {
+            if (variant == 1) state[IDN] = 0.0;
+            if (variant == 2) state[IEN] = 0.5; // Exactly zero thermal energy.
+            if (variant == 3) state[IM2] = nan_value;
+          } else if (phase == 2) {
+            state[IDN] = 0.0; // Newly mark cells that were initially admissible too.
+          }
+          const bool expected_bad = phase == 2 || (phase == 0 && variant != 0);
+          const bool actual_bad = MarkCTTroubledState(state, flags(b, 0, k, j, i));
+          if (actual_bad != expected_bad) ++bad;
+        },
+        Kokkos::Sum<std::int64_t>(classification_mismatches));
+    return classification_mismatches;
+  };
+  std::int64_t classification_mismatches = mark_synthetic_states(0);
+  const auto marking_mismatches = count_mismatches(1);
+  classification_mismatches += mark_synthetic_states(1); // All admissible recheck.
+  const auto persistence_mismatches = count_mismatches(1);
+  classification_mismatches += mark_synthetic_states(2);
+  const auto expansion_mismatches = count_mismatches(2);
+
+  // Emulate the next stage reset, and leave clean workspace for real detection.
+  ResetCTTroubledFlags(md);
+  Kokkos::fence();
+  const auto next_reset_mismatches = count_mismatches(0);
+  const bool passed = reset_mismatches == 0 && marking_mismatches == 0 &&
+                      persistence_mismatches == 0 && expansion_mismatches == 0 &&
+                      next_reset_mismatches == 0 && classification_mismatches == 0;
+  std::cout << "[CT flag lifecycle] rank=" << parthenon::Globals::my_rank
+            << " stage=" << stage << " interior_cells=" << cells
+            << " reset_mismatches=" << reset_mismatches
+            << " marking_mismatches=" << marking_mismatches
+            << " persistence_mismatches=" << persistence_mismatches
+            << " expansion_mismatches=" << expansion_mismatches
+            << " next_reset_mismatches=" << next_reset_mismatches
+            << " classification_mismatches=" << classification_mismatches
+            << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
+  PARTHENON_REQUIRE(passed, "CT troubled-flag lifecycle self-test failed.");
+  return TaskStatus::complete;
+}
+
 TaskStatus FirstOrderFluxCorrectCT(
     MeshData<Real> *mu0, MeshData<Real> *mu1,
     const Real gam0, const Real gam1, const Real beta_dt)
 {
-  // Diagnostic only: predict the source-free FV/CT stage without modifying
+  // Predict the source-free FV/CT stage without modifying
   // conserved variables, staggered fields, face fluxes or edge EMFs.
   auto pmb = mu0->GetBlockData(0)->GetBlockPointer();
   IndexRange ib = pmb->cellbounds.GetBoundsI(IndexDomain::interior);
@@ -283,6 +422,10 @@ TaskStatus FirstOrderFluxCorrectCT(
 
   const auto &trial_pack =
       mu0->PackVariables(std::vector<std::string>{"ct_fofc_trial"});
+
+  const auto &troubled_pack =
+      mu0->PackVariables(
+          std::vector<std::string>{"ct_fofc_troubled"});
 
   const bool correct_ct_energy = pkg->Param<bool>("ct_energy_correction");
 
@@ -325,7 +468,7 @@ TaskStatus FirstOrderFluxCorrectCT(
 
           // helper to check dens or thermal energy
           // is negative or nan
-          if (!IsCTStateAdmissible(new_cons)) {
+          if (MarkCTTroubledState(new_cons, troubled_pack(b, 0, k, j, i))) {
             ++lnum_bad;
           }
           

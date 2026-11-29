@@ -41,6 +41,11 @@ TaskStatus CalculateLowOrderFluxesCT(MeshData<Real> *md);
 
 TaskStatus AssembleLowOrderCornerEMFCT(MeshData<Real> *md);
 
+TaskStatus ResetCTTroubledFlags(MeshData<Real> *md);
+
+// Synthetic flag lifecycle only; leaves flag workspace cleared for real detection.
+TaskStatus TestCTTroubledFlags(MeshData<Real> *md, const int stage);
+
 // Single-block flux/EMF diagnostic: coverage/reference and production preservation.
 TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage);
 
