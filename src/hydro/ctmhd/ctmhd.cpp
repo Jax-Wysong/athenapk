@@ -30,6 +30,7 @@
 #include "ctmhd.hpp"
 #include "ct_update_helpers.hpp"
 #include "ct_fofc_helper.hpp"
+#include "ct_contact_emf_helpers.hpp"
 
 // Kokkos headers
 #include <Kokkos_MathematicalFunctions.hpp>
@@ -39,8 +40,8 @@ using namespace parthenon::package::prelude;
 using TE = parthenon::TopologicalElement;
 
 namespace Hydro::CTMHD {
-
-TaskStatus Assemble_Corner_EMF(MeshData<Real> *md) {
+TaskStatus Assemble_Corner_EMF(MeshData<Real> *md)
+{
   auto pmb = md->GetBlockData(0)->GetBlockPointer();
   const int ndim = pmb->pmy_mesh->ndim;
 
@@ -98,101 +99,11 @@ TaskStatus Assemble_Corner_EMF(MeshData<Real> *md) {
         auto &Bface = Bface_pack(b);
         const auto &prim = prim_pack(b);
         const auto &coords = prim_pack.GetCoords(b);
-        const Real dx = coords.Dxc<1>(k, j, i); // cell-spacing 'width' in x
-        const Real dy = coords.Dxc<2>(k, j, i);
 
-        // |----------- Step 1 -----------|
-        // the edge EMFs will be stored in the flux of Bface, Artemis-style (mhd.cpp)
-        //                                     x-flux, By-var
-        const Real emfx_face_j_i = -cons.flux(X1DIR, IB2, k, j, i);
-        const Real emfx_face_jm1_i = -cons.flux(X1DIR, IB2, k, j - 1, i);
-        //                                     y-flux, Bx-var
-        const Real emfy_face_j_i = cons.flux(X2DIR, IB1, k, j, i);
-        const Real emfy_face_j_im1 = cons.flux(X2DIR, IB1, k, j, i - 1);
-        //  |------------------------------|
-
-        // |----------- Step 2 -----------|
-        // const Real &ux = prim(IV1, k, j, i);
-        // const Real &uy = prim(IV2, k, j, i);
-        // const Real &bx = prim(IB1, k, j, i);
-        // const Real &by = prim(IB2, k, j, i);
-
-        // emfz_cell_center = uy*bx - ux*by
-        const Real emfz_cell_j_i = prim(IV2, k, j, i) * prim(IB1, k, j, i) -
-                                   prim(IV1, k, j, i) * prim(IB2, k, j, i);
-        const Real emfz_cell_jm1_i = prim(IV2, k, j - 1, i) * prim(IB1, k, j - 1, i) -
-                                     prim(IV1, k, j - 1, i) * prim(IB2, k, j - 1, i);
-        const Real emfz_cell_jm1_im1 =
-            prim(IV2, k, j - 1, i - 1) * prim(IB1, k, j - 1, i - 1) -
-            prim(IV1, k, j - 1, i - 1) * prim(IB2, k, j - 1, i - 1);
-        const Real emfz_cell_j_im1 = prim(IV2, k, j, i - 1) * prim(IB1, k, j, i - 1) -
-                                     prim(IV1, k, j, i - 1) * prim(IB2, k, j, i - 1);
-        // |------------------------------|
-
-        // |----------- Step 3 -----------|
-        const Real rho_ux_face_j_i = cons.flux(X1DIR, IDN, k, j, i);
-        const Real rho_ux_face_jm1_i = cons.flux(X1DIR, IDN, k, j - 1, i);
-
-        const Real rho_uy_face_j_i = cons.flux(X2DIR, IDN, k, j, i);
-        const Real rho_uy_face_j_im1 = cons.flux(X2DIR, IDN, k, j, i - 1);
-        // NOTE! what the upwinded scheme really calls for is the sign of ux and uy
-        // at the face, but since rho is (should be) positive, using
-        // rho_ux and rho_uy should be fine
-        // |------------------------------|
-
-        // |----------- Step 4 -----------|
-        // Store the edge electric field in the face variable's flux array.
         Real &emfz_corner =
             Bface.template flux<parthenon::TopologicalType::Edge>(X3DIR, 0, k, j, i);
-        Real dEz_dy_xp_quarter = 0;
-        Real dEz_dy_xp_three_quarter = 0;
-        Real dEz_dx_yp_quarter = 0;
-        Real dEz_dx_yp_three_quarter = 0;
 
-        // upwinded corner emfs, following GS05
-        if (rho_ux_face_jm1_i > 0) {
-          dEz_dy_xp_quarter = 2.0 * (emfy_face_j_im1 - emfz_cell_jm1_im1) / dy;
-        } else if (rho_ux_face_jm1_i < 0) {
-          dEz_dy_xp_quarter = 2.0 * (emfy_face_j_i - emfz_cell_jm1_i) / dy;
-        } else {
-          dEz_dy_xp_quarter = 0.5 * (2.0 * (emfy_face_j_im1 - emfz_cell_jm1_im1) / dy +
-                                     2.0 * (emfy_face_j_i - emfz_cell_jm1_i) / dy);
-        }
-
-        if (rho_ux_face_j_i > 0) {
-          dEz_dy_xp_three_quarter = 2.0 * (emfz_cell_j_im1 - emfy_face_j_im1) / dy;
-        } else if (rho_ux_face_j_i < 0) {
-          dEz_dy_xp_three_quarter = 2.0 * (emfz_cell_j_i - emfy_face_j_i) / dy;
-        } else {
-          dEz_dy_xp_three_quarter =
-              0.5 * (2.0 * (emfz_cell_j_im1 - emfy_face_j_im1) / dy +
-                     2.0 * (emfz_cell_j_i - emfy_face_j_i) / dy);
-        }
-
-        if (rho_uy_face_j_im1 > 0) {
-          dEz_dx_yp_quarter = 2.0 * (emfx_face_jm1_i - emfz_cell_jm1_im1) / dx;
-        } else if (rho_uy_face_j_im1 < 0) {
-          dEz_dx_yp_quarter = 2.0 * (emfx_face_j_i - emfz_cell_j_im1) / dx;
-        } else {
-          dEz_dx_yp_quarter = 0.5 * (2.0 * (emfx_face_jm1_i - emfz_cell_jm1_im1) / dx +
-                                     2.0 * (emfx_face_j_i - emfz_cell_j_im1) / dx);
-        }
-
-        if (rho_uy_face_j_i > 0) {
-          dEz_dx_yp_three_quarter = 2.0 * (emfz_cell_jm1_i - emfx_face_jm1_i) / dx;
-        } else if (rho_uy_face_j_i < 0) {
-          dEz_dx_yp_three_quarter = 2.0 * (emfz_cell_j_i - emfx_face_j_i) / dx;
-        } else {
-          dEz_dx_yp_three_quarter =
-              0.5 * (2.0 * (emfz_cell_jm1_i - emfx_face_jm1_i) / dx +
-                     2.0 * (emfz_cell_j_i - emfx_face_j_i) / dx);
-        }
-
-        // finally
-        emfz_corner =
-            (0.25 * (emfx_face_jm1_i + emfx_face_j_i + emfy_face_j_im1 + emfy_face_j_i) +
-             dy / 8.0 * (dEz_dy_xp_quarter - dEz_dy_xp_three_quarter) +
-             dx / 8.0 * (dEz_dx_yp_quarter - dEz_dx_yp_three_quarter));
+        emfz_corner = Hydro::CTMHD::CTContactEzValue(cons, prim, coords, k, j, i);
       });
 
   // for y-normal direction (Ey_edges)
@@ -205,97 +116,11 @@ TaskStatus Assemble_Corner_EMF(MeshData<Real> *md) {
           auto &Bface = Bface_pack(b);
           const auto &prim = prim_pack(b);
           const auto &coords = prim_pack.GetCoords(b);
-          const Real dx = coords.Dxc<1>(k, j, i); // cell-spacing 'width' in x
-          const Real dz = coords.Dxc<3>(k, j, i);
 
-          // |----------- Step 1 -----------|
-          // the edge EMFs will be stored in the flux of Bface, Artemis-style (mhd.cpp)
-          //                                     x-flux, Bz-var
-          const Real emfx_face_k_i = cons.flux(X1DIR, IB3, k, j, i);
-          const Real emfx_face_km1_i = cons.flux(X1DIR, IB3, k - 1, j, i);
-          //                                     z-flux, Bx-var
-          const Real emfz_face_k_i = -cons.flux(X3DIR, IB1, k, j, i);
-          const Real emfz_face_k_im1 = -cons.flux(X3DIR, IB1, k, j, i - 1);
-          //  |------------------------------|
-
-          // |----------- Step 2 -----------|
-
-          // emfy_cell_center = uxBz - vzBx
-          const Real emfy_cell_k_i = -prim(IV3, k, j, i) * prim(IB1, k, j, i) +
-                                     prim(IV1, k, j, i) * prim(IB3, k, j, i);
-          const Real emfy_cell_km1_i = -prim(IV3, k - 1, j, i) * prim(IB1, k - 1, j, i) +
-                                       prim(IV1, k - 1, j, i) * prim(IB3, k - 1, j, i);
-          const Real emfy_cell_km1_im1 =
-              -prim(IV3, k - 1, j, i - 1) * prim(IB1, k - 1, j, i - 1) +
-              prim(IV1, k - 1, j, i - 1) * prim(IB3, k - 1, j, i - 1);
-          const Real emfy_cell_k_im1 = -prim(IV3, k, j, i - 1) * prim(IB1, k, j, i - 1) +
-                                       prim(IV1, k, j, i - 1) * prim(IB3, k, j, i - 1);
-          // |------------------------------|
-
-          // |----------- Step 3 -----------|
-          const Real rho_ux_face_k_i = cons.flux(X1DIR, IDN, k, j, i);
-          const Real rho_ux_face_km1_i = cons.flux(X1DIR, IDN, k - 1, j, i);
-
-          const Real rho_uz_face_k_i = cons.flux(X3DIR, IDN, k, j, i);
-          const Real rho_uz_face_k_im1 = cons.flux(X3DIR, IDN, k, j, i - 1);
-          // NOTE! what the upwinded scheme really calls for is the sign of ux and uy
-          // at the face, but since rho is (should be) positive, using
-          // rho_ux and rho_uy should be fine
-          // |------------------------------|
-
-          // |----------- Step 4 -----------|
-          // Store the edge electric field in the face variable's flux array.
           Real &emfy_corner =
               Bface.template flux<parthenon::TopologicalType::Edge>(X2DIR, 0, k, j, i);
-          Real dEy_dz_xp_quarter = 0;
-          Real dEy_dz_xp_three_quarter = 0;
-          Real dEy_dx_zp_quarter = 0;
-          Real dEy_dx_zp_three_quarter = 0;
 
-          // upwinded corner emfs, following GS05
-          if (rho_ux_face_km1_i > 0) {
-            dEy_dz_xp_quarter = 2.0 * (emfz_face_k_im1 - emfy_cell_km1_im1) / dz;
-          } else if (rho_ux_face_km1_i < 0) {
-            dEy_dz_xp_quarter = 2.0 * (emfz_face_k_i - emfy_cell_km1_i) / dz;
-          } else {
-            dEy_dz_xp_quarter = 0.5 * (2.0 * (emfz_face_k_im1 - emfy_cell_km1_im1) / dz +
-                                       2.0 * (emfz_face_k_i - emfy_cell_km1_i) / dz);
-          }
-
-          if (rho_ux_face_k_i > 0) {
-            dEy_dz_xp_three_quarter = 2.0 * (emfy_cell_k_im1 - emfz_face_k_im1) / dz;
-          } else if (rho_ux_face_k_i < 0) {
-            dEy_dz_xp_three_quarter = 2.0 * (emfy_cell_k_i - emfz_face_k_i) / dz;
-          } else {
-            dEy_dz_xp_three_quarter =
-                0.5 * (2.0 * (emfy_cell_k_im1 - emfz_face_k_im1) / dz +
-                       2.0 * (emfy_cell_k_i - emfz_face_k_i) / dz);
-          }
-
-          if (rho_uz_face_k_im1 > 0) {
-            dEy_dx_zp_quarter = 2.0 * (emfx_face_km1_i - emfy_cell_km1_im1) / dx;
-          } else if (rho_uz_face_k_im1 < 0) {
-            dEy_dx_zp_quarter = 2.0 * (emfx_face_k_i - emfy_cell_k_im1) / dx;
-          } else {
-            dEy_dx_zp_quarter = 0.5 * (2.0 * (emfx_face_km1_i - emfy_cell_km1_im1) / dx +
-                                       2.0 * (emfx_face_k_i - emfy_cell_k_im1) / dx);
-          }
-
-          if (rho_uz_face_k_i > 0) {
-            dEy_dx_zp_three_quarter = 2.0 * (emfy_cell_km1_i - emfx_face_km1_i) / dx;
-          } else if (rho_uz_face_k_i < 0) {
-            dEy_dx_zp_three_quarter = 2.0 * (emfy_cell_k_i - emfx_face_k_i) / dx;
-          } else {
-            dEy_dx_zp_three_quarter =
-                0.5 * (2.0 * (emfy_cell_km1_i - emfx_face_km1_i) / dx +
-                       2.0 * (emfy_cell_k_i - emfx_face_k_i) / dx);
-          }
-
-          // finally
-          emfy_corner = (0.25 * (emfx_face_km1_i + emfx_face_k_i + emfz_face_k_im1 +
-                                 emfz_face_k_i) +
-                         dz / 8.0 * (dEy_dz_xp_quarter - dEy_dz_xp_three_quarter) +
-                         dx / 8.0 * (dEy_dx_zp_quarter - dEy_dx_zp_three_quarter));
+          emfy_corner = Hydro::CTMHD::CTContactEyValue(cons, prim, coords, k, j, i);
         });
 
     // for x- normal direction (Ex_edges)
@@ -307,97 +132,11 @@ TaskStatus Assemble_Corner_EMF(MeshData<Real> *md) {
           auto &Bface = Bface_pack(b);
           const auto &prim = prim_pack(b);
           const auto &coords = prim_pack.GetCoords(b);
-          const Real dy = coords.Dxc<2>(k, j, i);
-          const Real dz = coords.Dxc<3>(k, j, i);
 
-          // |----------- Step 1 -----------|
-          // the edge EMFs will be stored in the flux of Bface, Artemis-style (mhd.cpp)
-          //                                     y-flux, Bz-var
-          const Real emfy_face_k_j = -cons.flux(X2DIR, IB3, k, j, i);
-          const Real emfy_face_km1_j = -cons.flux(X2DIR, IB3, k - 1, j, i);
-          //                                     z-flux, By-var
-          const Real emfz_face_k_j = cons.flux(X3DIR, IB2, k, j, i);
-          const Real emfz_face_k_jm1 = cons.flux(X3DIR, IB2, k, j - 1, i);
-          //  |------------------------------|
-
-          // |----------- Step 2 -----------|
-
-          // emfy_cell_center = uzBy - vyBz
-          const Real emfx_cell_k_j = prim(IV3, k, j, i) * prim(IB2, k, j, i) -
-                                     prim(IV2, k, j, i) * prim(IB3, k, j, i);
-          const Real emfx_cell_km1_j = prim(IV3, k - 1, j, i) * prim(IB2, k - 1, j, i) -
-                                       prim(IV2, k - 1, j, i) * prim(IB3, k - 1, j, i);
-          const Real emfx_cell_km1_jm1 =
-              prim(IV3, k - 1, j - 1, i) * prim(IB2, k - 1, j - 1, i) -
-              prim(IV2, k - 1, j - 1, i) * prim(IB3, k - 1, j - 1, i);
-          const Real emfx_cell_k_jm1 = prim(IV3, k, j - 1, i) * prim(IB2, k, j - 1, i) -
-                                       prim(IV2, k, j - 1, i) * prim(IB3, k, j - 1, i);
-          // |------------------------------|
-
-          // |----------- Step 3 -----------|
-          const Real rho_uy_face_k_j = cons.flux(X2DIR, IDN, k, j, i);
-          const Real rho_uy_face_km1_j = cons.flux(X2DIR, IDN, k - 1, j, i);
-
-          const Real rho_uz_face_k_j = cons.flux(X3DIR, IDN, k, j, i);
-          const Real rho_uz_face_k_jm1 = cons.flux(X3DIR, IDN, k, j - 1, i);
-          // NOTE! what the upwinded scheme really calls for is the sign of ux and uy
-          // at the face, but since rho is (should be) positive, using
-          // rho_ux and rho_uy should be fine
-          // |------------------------------|
-
-          // |----------- Step 4 -----------|
-          // Store the edge electric field in the face variable's flux array.
           Real &emfx_corner =
               Bface.template flux<parthenon::TopologicalType::Edge>(X1DIR, 0, k, j, i);
-          Real dEx_dz_yp_quarter = 0;
-          Real dEx_dz_yp_three_quarter = 0;
-          Real dEx_dy_zp_quarter = 0;
-          Real dEx_dy_zp_three_quarter = 0;
 
-          // upwinded corner emfs, following GS05
-          if (rho_uy_face_km1_j > 0) {
-            dEx_dz_yp_quarter = 2.0 * (emfz_face_k_jm1 - emfx_cell_km1_jm1) / dz;
-          } else if (rho_uy_face_km1_j < 0) {
-            dEx_dz_yp_quarter = 2.0 * (emfz_face_k_j - emfx_cell_km1_j) / dz;
-          } else {
-            dEx_dz_yp_quarter = 0.5 * (2.0 * (emfz_face_k_jm1 - emfx_cell_km1_jm1) / dz +
-                                       2.0 * (emfz_face_k_j - emfx_cell_km1_j) / dz);
-          }
-
-          if (rho_uy_face_k_j > 0) {
-            dEx_dz_yp_three_quarter = 2.0 * (emfx_cell_k_jm1 - emfz_face_k_jm1) / dz;
-          } else if (rho_uy_face_k_j < 0) {
-            dEx_dz_yp_three_quarter = 2.0 * (emfx_cell_k_j - emfz_face_k_j) / dz;
-          } else {
-            dEx_dz_yp_three_quarter =
-                0.5 * (2.0 * (emfx_cell_k_jm1 - emfz_face_k_jm1) / dz +
-                       2.0 * (emfx_cell_k_j - emfz_face_k_j) / dz);
-          }
-
-          if (rho_uz_face_k_jm1 > 0) {
-            dEx_dy_zp_quarter = 2.0 * (emfy_face_km1_j - emfx_cell_km1_jm1) / dy;
-          } else if (rho_uz_face_k_jm1 < 0) {
-            dEx_dy_zp_quarter = 2.0 * (emfy_face_k_j - emfx_cell_k_jm1) / dy;
-          } else {
-            dEx_dy_zp_quarter = 0.5 * (2.0 * (emfy_face_km1_j - emfx_cell_km1_jm1) / dy +
-                                       2.0 * (emfy_face_k_j - emfx_cell_k_jm1) / dy);
-          }
-
-          if (rho_uz_face_k_j > 0) {
-            dEx_dy_zp_three_quarter = 2.0 * (emfx_cell_km1_j - emfy_face_km1_j) / dy;
-          } else if (rho_uz_face_k_j < 0) {
-            dEx_dy_zp_three_quarter = 2.0 * (emfx_cell_k_j - emfy_face_k_j) / dy;
-          } else {
-            dEx_dy_zp_three_quarter =
-                0.5 * (2.0 * (emfx_cell_km1_j - emfy_face_km1_j) / dy +
-                       2.0 * (emfx_cell_k_j - emfy_face_k_j) / dy);
-          }
-
-          // finally
-          emfx_corner = (0.25 * (emfy_face_km1_j + emfy_face_k_j + emfz_face_k_jm1 +
-                                 emfz_face_k_j) +
-                         dz / 8.0 * (dEx_dz_yp_quarter - dEx_dz_yp_three_quarter) +
-                         dy / 8.0 * (dEx_dy_zp_quarter - dEx_dy_zp_three_quarter));
+          emfx_corner = Hydro::CTMHD::CTContactExValue(cons, prim, coords, k, j, i);
         });
   }
 
@@ -708,6 +447,89 @@ TaskStatus CalculateLowOrderFluxesCT(MeshData<Real> *md)
 
 }
 
+TaskStatus AssembleLowOrderCornerEMFCT(MeshData<Real> *md)
+{
+  auto pmb = md->GetBlockData(0)->GetBlockPointer();
+  const int ndim = pmb->pmy_mesh->ndim;
+  if (ndim < 2) return TaskStatus::complete;
+
+  auto prim_pack =
+      md->PackVariables(std::vector<std::string>{"prim"});
+
+  auto low_flux_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_low_flux"});
+
+  auto low_emf_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_low_emf"});
+
+
+
+  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+
+
+  // loops need to run over the interior domain + 1 so
+  // they reach the end of the mesh
+  // for z-normal direction (Ez_edges)
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "CT low-order Ez candidates",
+      parthenon::DevExecSpace(),
+      0, low_emf_pack.GetDim(5) - 1,
+      kb.s, kb.e,
+      jb.s, jb.e + 1,
+      ib.s, ib.e + 1,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        const auto &prim = prim_pack(b);
+        const auto &coords = prim_pack.GetCoords(b);
+        const CTFaceFluxOutput low_flux{low_flux_pack(b)};
+        auto &low_emf = low_emf_pack(b);
+
+        low_emf(TE::E3, 0, k, j, i) =
+            CTContactEzValue(low_flux, prim, coords, k, j, i);
+      });
+
+  // for y-normal direction (Ey_edges)
+  if (ndim > 2) {
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT low-order Ey candidates",
+        parthenon::DevExecSpace(),
+        0, low_emf_pack.GetDim(5) - 1,
+        kb.s, kb.e + 1,
+        jb.s, jb.e,
+        ib.s, ib.e + 1,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const auto &prim = prim_pack(b);
+          const auto &coords = prim_pack.GetCoords(b);
+          const CTFaceFluxOutput low_flux{low_flux_pack(b)};
+          auto &low_emf = low_emf_pack(b);
+
+          low_emf(TE::E2, 0, k, j, i) =
+              CTContactEyValue(low_flux, prim, coords, k, j, i);
+        });
+
+    // for x- normal direction (Ex_edges)
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT low-order Ex candidates",
+        parthenon::DevExecSpace(),
+        0, low_emf_pack.GetDim(5) - 1,
+        kb.s, kb.e + 1,
+        jb.s, jb.e + 1,
+        ib.s, ib.e,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const auto &prim = prim_pack(b);
+          const auto &coords = prim_pack.GetCoords(b);
+          const CTFaceFluxOutput low_flux{low_flux_pack(b)};
+          auto &low_emf = low_emf_pack(b);
+
+          low_emf(TE::E1, 0, k, j, i) =
+              CTContactExValue(low_flux, prim, coords, k, j, i);
+        });
+  }
+
+  return TaskStatus::complete;
+}
+
 TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage) {
   auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
   auto pkg = pmb->packages.Get("Hydro");
@@ -896,6 +718,84 @@ TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage) {
             << " status=" << (passed ? "PASS" : "FAIL");
     std::cout << message.str() << std::endl;
   }
+  // The preceding reference loops have filled all required scratch face-flux
+  // halos. Check the edge assembly's wiring/coverage against those fluxes, using
+  // the shared, previously extracted CT-contact formulas (not a new formula test).
+  if (ndim >= 2) {
+    auto emf_candidate = md->GetBlockData(0)->PackVariables(
+        std::vector<std::string>{"ct_fofc_low_emf"});
+    for (int d = 0; d < 3; ++d) {
+      if (edges[d] == 0) continue;
+      const int iu = ib.e + (d != 0);
+      const int ju = jb.e + (d != 1);
+      const int ku = kb.e + ((ndim == 3) && (d != 2));
+      const auto el = (d == 0) ? TE::E1 : ((d == 1) ? TE::E2 : TE::E3);
+      parthenon::par_for(
+          DEFAULT_LOOP_PATTERN, "PoisonCTEmfCandidates", parthenon::DevExecSpace(),
+          kb.s, ku, jb.s, ju, ib.s, iu,
+          KOKKOS_LAMBDA(const int k, const int j, const int i) {
+            emf_candidate(el, 0, k, j, i) = nan_value;
+          });
+    }
+    Kokkos::fence();
+    AssembleLowOrderCornerEMFCT(md);
+    Kokkos::fence();
+
+    for (int d = 0; d < 3; ++d) {
+      if (edges[d] == 0) continue;
+      const int iu = ib.e + (d != 0);
+      const int ju = jb.e + (d != 1);
+      const int ku = kb.e + ((ndim == 3) && (d != 2));
+      const auto el = (d == 0) ? TE::E1 : ((d == 1) ? TE::E2 : TE::E3);
+      Real max_scaled_error = 0.0;
+      std::int64_t nonfinite = 0;
+      Kokkos::parallel_reduce(
+          "CheckCTEmfCandidates",
+          Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<3>>(
+              {kb.s, jb.s, ib.s}, {ku + 1, ju + 1, iu + 1}),
+          KOKKOS_LAMBDA(const int k, const int j, const int i, Real &max_error,
+                        std::int64_t &bad) {
+            const auto &coords = prim.GetCoords();
+            Real expected;
+            if (d == 0) {
+              expected = CTContactExValue(reference_flux, prim, coords, k, j, i);
+            } else if (d == 1) {
+              expected = CTContactEyValue(reference_flux, prim, coords, k, j, i);
+            } else {
+              expected = CTContactEzValue(reference_flux, prim, coords, k, j, i);
+            }
+            const Real actual = emf_candidate(el, 0, k, j, i);
+            if (!Kokkos::isfinite(actual) || !Kokkos::isfinite(expected)) {
+              ++bad;
+              return;
+            }
+            const Real error = Kokkos::fabs(actual - expected) /
+                Kokkos::fmax(1.0, Kokkos::fmax(Kokkos::fabs(actual),
+                                              Kokkos::fabs(expected)));
+            if (!Kokkos::isfinite(error)) ++bad;
+            else max_error = Kokkos::fmax(max_error, error);
+          },
+          Kokkos::Max<Real>(max_scaled_error), Kokkos::Sum<std::int64_t>(nonfinite));
+      const bool passed = nonfinite == 0 && max_scaled_error <= tolerance;
+      all_passed = all_passed && passed;
+      std::ostringstream message;
+      message << std::scientific << std::setprecision(16)
+              << "[CT EMF candidate diagnostic] rank=" << parthenon::Globals::my_rank
+              << " stage=" << stage << " ndim=" << ndim << " direction=" << d + 1
+              << " edges_checked=" << edges[d]
+              << " max_scaled_error=" << max_scaled_error << " tolerance=" << tolerance
+              << " nonfinite=" << nonfinite << " status=" << (passed ? "PASS" : "FAIL");
+      std::cout << message.str() << std::endl;
+    }
+  } else {
+    // Exercise the actual early return without packing or reading inactive edges.
+    AssembleLowOrderCornerEMFCT(md);
+    std::cout << "[CT EMF candidate diagnostic] rank=" << parthenon::Globals::my_rank
+              << " stage=" << stage << " ndim=1 edges_checked=0 skipped=1D"
+              << " status=SKIP" << std::endl;
+  }
+
+  // This comparison now covers both face-flux and edge-EMF candidate generation.
   const auto changed = snapshot_or_check(false);
   all_passed = all_passed && changed == 0;
   std::cout << "[CT candidate preservation] rank=" << parthenon::Globals::my_rank

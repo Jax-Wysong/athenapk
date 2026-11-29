@@ -39,7 +39,9 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md);
 
 TaskStatus CalculateLowOrderFluxesCT(MeshData<Real> *md);
 
-// Single-block diagnostic: candidate coverage/reference and production preservation.
+TaskStatus AssembleLowOrderCornerEMFCT(MeshData<Real> *md);
+
+// Single-block flux/EMF diagnostic: coverage/reference and production preservation.
 TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage);
 
 } // namespace Hydro::CTMHD
