@@ -976,6 +976,23 @@ std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
         std::vector<int>{nhydro});
 
     pkg->AddField("ct_fofc_trial", trial_m);
+
+    // Troubled-cell selection, reset at the beginning of each RK stage.
+    Metadata troubled_m(
+        {Metadata::Cell, Metadata::Derived, Metadata::OneCopy});
+    pkg->AddField("ct_fofc_troubled", troubled_m);
+
+    // Complete low-order flux candidates, including passive scalars.
+    Metadata low_flux_m(
+        {Metadata::Face, Metadata::Derived, Metadata::OneCopy},
+        std::vector<int>{nhydro + nscalars});
+    pkg->AddField("ct_fofc_low_flux", low_flux_m);
+
+    // Complete low-order electric-field candidates at edges.
+    Metadata low_emf_m(
+        {Metadata::Edge, Metadata::Derived, Metadata::OneCopy});
+    pkg->AddField("ct_fofc_low_emf", low_emf_m);
+
   }
 
   if (fluid == Fluid::ctmhd || fluid == Fluid::ucthlldmhd) {

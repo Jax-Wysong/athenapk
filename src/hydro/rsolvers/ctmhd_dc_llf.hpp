@@ -41,15 +41,35 @@ struct CTMHDCons1D {
   Real d, mx, my, mz, e, by, bz;
 };
 
+// Present a face-centered candidate field through the solver's flux interface.
+struct CTFaceFluxOutput {
+  parthenon::VariablePack<Real> values;
+
+  KOKKOS_INLINE_FUNCTION
+  Real &flux(const int dir, const int n, const int k,
+             const int j, const int i) const {
+    using TE = parthenon::TopologicalElement;
+    if (dir == X1DIR) return values(TE::F1, n, k, j, i);
+    if (dir == X2DIR) return values(TE::F2, n, k, j, i);
+    return values(TE::F3, n, k, j, i);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  int GetDim(const int dim) const {
+    return values.GetDim(dim);
+  }
+};
+
 // TODO(pgrete) move to a more central center and add logic
 constexpr int NCTMHD = 8;
 
 template <>
 struct Riemann<Fluid::ctmhd, RiemannSolver::llf> {
+  template <typename FluxOutput>
   static KOKKOS_INLINE_FUNCTION void Solve(const AdiabaticCTMHDEOS &eos, const int k,
                                            const int j, const int i, const int ivx,
                                            const VariablePack<Real> &prim,
-                                           VariableFluxPack<Real> &cons,
+                                           FluxOutput &cons,
                                            const Real b_normal) {
     const int ivy = IV1 + ((ivx - IV1) + 1) % 3;
     const int ivz = IV1 + ((ivx - IV1) + 2) % 3;

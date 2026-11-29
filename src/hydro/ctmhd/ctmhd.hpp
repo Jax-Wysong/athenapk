@@ -34,8 +34,13 @@ TaskStatus CompareCTTrialState(MeshData<Real> *mu0, const int stage);
 
 TaskStatus TestCTStateAdmissibility();
 
-// Isolated synthetic flux checks; requires a 3D CT-contact mesh. Not driver-hooked yet.
+// Isolated synthetic flux checks; enabled at startup for 3D CT diagnostics.
 TaskStatus TestCTLLFFluxes(MeshData<Real> *md);
+
+TaskStatus CalculateLowOrderFluxesCT(MeshData<Real> *md);
+
+// Single-block diagnostic: candidate coverage/reference and production preservation.
+TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage);
 
 } // namespace Hydro::CTMHD
 

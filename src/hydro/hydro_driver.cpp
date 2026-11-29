@@ -554,6 +554,12 @@ TaskCollection HydroDriver::MakeTaskCollection(BlockList_t &blocks, int stage) {
       ct_emf =
           tl.AddTask(calc_flux, Hydro::UCTHLLDMHD::Assemble_HLLD_Edge_EMF, mu0.get());
     }
+    if (hydro_pkg->Param<bool>("ct_fofc_diagnostics")) {
+      // Complete the isolated candidate checks before any production corrections
+      // or updates can change the arrays being checked for preservation.
+      ct_emf = tl.AddTask(ct_emf, Hydro::CTMHD::DiagnoseLowOrderFluxesCT,
+                          mu0.get(), stage);
+    }
     // TODO(pgrete) figure out what to do about the sources from the first stage
     // that are potentially disregarded when the (m)hd fluxes are corrected in the second
     // stage.

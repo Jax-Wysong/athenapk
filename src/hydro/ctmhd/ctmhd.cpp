@@ -605,6 +605,309 @@ TaskStatus FirstOrderFluxCorrectCT(
 
 }
 
+// This function generates low order flux candidates
+// on all blocks in the MeshData pack. When a cell is tagged as
+// troubled, we will replace its face fluxes with the ones
+// already stored in here
+TaskStatus CalculateLowOrderFluxesCT(MeshData<Real> *md)
+{
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  auto hydro_pkg = pmb->packages.Get("Hydro");
+  const auto eos = hydro_pkg->Param<AdiabaticCTMHDEOS>("eos");
+  const int ndim = pmb->pmy_mesh->ndim;
+
+
+  auto prim_pack =
+      md->PackVariables(std::vector<std::string>{"prim"});
+
+  auto Bface_pack =
+      md->PackVariables(std::vector<std::string>{"Bface"});
+
+  auto low_flux_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_low_flux"});
+
+
+
+  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+
+
+
+  const int j_pad = (ndim >= 2) ? 1 : 0;
+  const int k_pad = (ndim >= 3) ? 1 : 0;
+
+  const int ibs = ib.s;
+  const int ibe = ib.e + 1;
+  const int jbs = jb.s - j_pad;
+  const int jbe = jb.e + j_pad;
+  const int kbs = kb.s - k_pad;
+  const int kbe = kb.e + k_pad;
+
+
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "CT first order flux correction on X1 face", parthenon::DevExecSpace(), 0,
+      low_flux_pack.GetDim(5) - 1, kbs, kbe, jbs, jbe, ibs, ibe,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        const auto &prim = prim_pack(b);
+        const auto &Bface = Bface_pack(b);
+        CTFaceFluxOutput output{low_flux_pack(b)};
+
+        const Real b_normal = Bface(TE::F1, 0, k, j, i);
+
+        ::Riemann<Fluid::ctmhd, RiemannSolver::llf>::Solve(
+            eos, k, j, i, IV1, prim, output, b_normal);
+      });
+
+  if (ndim >=2){
+
+    const int ibs = ib.s - 1;
+    const int ibe = ib.e + 1;
+    const int jbs = jb.s;
+    const int jbe = jb.e + 1;
+    const int kbs = kb.s - k_pad;
+    const int kbe = kb.e + k_pad;
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT first order flux correction on X2 face", parthenon::DevExecSpace(), 0,
+        low_flux_pack.GetDim(5) - 1, kbs, kbe, jbs, jbe, ibs, ibe,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const auto &prim = prim_pack(b);
+          const auto &Bface = Bface_pack(b);
+          CTFaceFluxOutput output{low_flux_pack(b)};
+
+          const Real b_normal = Bface(TE::F2, 0, k, j, i);
+
+          ::Riemann<Fluid::ctmhd, RiemannSolver::llf>::Solve(
+              eos, k, j, i, IV2, prim, output, b_normal);
+        });
+      }
+
+  if (ndim >2){
+
+    const int ibs = ib.s - 1;
+    const int ibe = ib.e + 1;
+    const int jbs = jb.s - 1;
+    const int jbe = jb.e + 1;
+    const int kbs = kb.s;
+    const int kbe = kb.e + 1;
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT first order flux correction on X3 face", parthenon::DevExecSpace(), 0,
+        low_flux_pack.GetDim(5) - 1, kbs, kbe, jbs, jbe, ibs, ibe,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const auto &prim = prim_pack(b);
+          const auto &Bface = Bface_pack(b);
+          CTFaceFluxOutput output{low_flux_pack(b)};
+
+          const Real b_normal = Bface(TE::F3, 0, k, j, i);
+
+          ::Riemann<Fluid::ctmhd, RiemannSolver::llf>::Solve(
+              eos, k, j, i, IV3, prim, output, b_normal);
+        });
+      }
+  return TaskStatus::complete;
+
+}
+
+TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage) {
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  auto pkg = pmb->packages.Get("Hydro");
+  PARTHENON_REQUIRE(pkg->Param<Fluid>("fluid") == Fluid::ctmhd &&
+                        pmb->pmy_mesh->nbtotal == 1 && md->NumBlocks() == 1 &&
+                        !pmb->pmy_mesh->multilevel,
+                    "CT candidate diagnostic currently requires single-block "
+                    "uniform CT-contact.");
+  const int ndim = pmb->pmy_mesh->ndim;
+  const auto eos = pkg->Param<AdiabaticCTMHDEOS>("eos");
+  const auto ib = pmb->cellbounds.GetBoundsI(IndexDomain::interior);
+  const auto jb = pmb->cellbounds.GetBoundsJ(IndexDomain::interior);
+  const auto kb = pmb->cellbounds.GetBoundsK(IndexDomain::interior);
+  const int nx = ib.e - ib.s + 1;
+  const int ny = jb.e - jb.s + 1;
+  const int nz = kb.e - kb.s + 1;
+  auto cons = md->GetBlockData(0)->PackVariablesAndFluxes(
+      std::vector<std::string>{"cons"});
+  auto prim = md->GetBlockData(0)->PackVariables(std::vector<std::string>{"prim"});
+  auto magnetic = md->GetBlockData(0)->PackVariablesAndFluxes(
+      std::vector<std::string>{"Bface"});
+  auto candidate = md->GetBlockData(0)->PackVariables(
+      std::vector<std::string>{"ct_fofc_low_flux"});
+  const int nvar = cons.GetDim(4);
+  PARTHENON_REQUIRE(candidate.GetDim(4) == nvar && prim.GetDim(4) == nvar,
+                    "CT candidate diagnostic requires matching variable counts.");
+
+  // Only initialized physical regions: interior cons/prim, active physical faces,
+  // and physical edges on which production EMFs were assembled. No inactive Bface
+  // components, 1D EMFs, ghost padding, or low-order EMFs are inspected.
+  const Kokkos::Array<std::int64_t, 3> faces = {
+      static_cast<std::int64_t>(nx + 1) * ny * nz,
+      (ndim >= 2) ? static_cast<std::int64_t>(nx) * (ny + 1) * nz : 0,
+      (ndim >= 3) ? static_cast<std::int64_t>(nx) * ny * (nz + 1) : 0};
+  const Kokkos::Array<std::int64_t, 3> edges = {
+      (ndim == 3) ? static_cast<std::int64_t>(nx) * (ny + 1) * (nz + 1) : 0,
+      (ndim == 3) ? static_cast<std::int64_t>(nx + 1) * ny * (nz + 1) : 0,
+      (ndim >= 2) ? static_cast<std::int64_t>(nx + 1) * (ny + 1) * nz : 0};
+  const std::int64_t cell_entries =
+      static_cast<std::int64_t>(nx) * ny * nz * 2 * nvar;
+  const std::int64_t face_entries = (faces[0] + faces[1] + faces[2]) * (nvar + 1);
+  const std::int64_t entries =
+      cell_entries + face_entries + edges[0] + edges[1] + edges[2];
+  Kokkos::View<Real *, parthenon::DevMemSpace> snapshot("ct_candidate_snapshot", entries);
+
+  // Snapshot and comparison traverse exactly the same initialized entries.
+  // Independent storage is essential: OneCopy stage aliases are not snapshots.
+  auto snapshot_or_check = [&](const bool save) {
+    std::int64_t changed_or_nonfinite = 0;
+    Kokkos::parallel_reduce(
+        "CTCandidateProductionSnapshot",
+        Kokkos::RangePolicy<parthenon::DevExecSpace, Kokkos::IndexType<std::int64_t>>(
+            0, entries),
+        KOKKOS_LAMBDA(const std::int64_t entry, std::int64_t &bad) {
+          Real value;
+          if (entry < cell_entries) {
+            const int v = entry % (2 * nvar);
+            const std::int64_t cell = entry / (2 * nvar);
+            const int i = ib.s + cell % nx;
+            const int j = jb.s + (cell / nx) % ny;
+            const int k = kb.s + cell / (static_cast<std::int64_t>(nx) * ny);
+            value = (v < nvar) ? cons(v, k, j, i) : prim(v - nvar, k, j, i);
+          } else if (entry < cell_entries + face_entries) {
+            const int v = (entry - cell_entries) % (nvar + 1);
+            std::int64_t face = (entry - cell_entries) / (nvar + 1);
+            int d = 0;
+            while (d < 2 && face >= faces[d]) {
+              face -= faces[d];
+              ++d;
+            }
+            const int ni = nx + (d == 0);
+            const int nj = ny + (d == 1);
+            const int i = ib.s + face % ni;
+            const int j = jb.s + (face / ni) % nj;
+            const int k = kb.s + face / (static_cast<std::int64_t>(ni) * nj);
+            const auto el = (d == 0) ? TE::F1 : ((d == 1) ? TE::F2 : TE::F3);
+            value = (v < nvar) ? cons.flux(d + 1, v, k, j, i)
+                               : magnetic(el, 0, k, j, i);
+          } else {
+            std::int64_t edge = entry - cell_entries - face_entries;
+            int d = 0;
+            while (d < 2 && edge >= edges[d]) {
+              edge -= edges[d];
+              ++d;
+            }
+            const int ni = nx + (d != 0);
+            const int nj = ny + (d != 1);
+            const int i = ib.s + edge % ni;
+            const int j = jb.s + (edge / ni) % nj;
+            const int k = kb.s + edge / (static_cast<std::int64_t>(ni) * nj);
+            value = magnetic.template flux<parthenon::TopologicalType::Edge>(
+                d + 1, 0, k, j, i);
+          }
+          if (save) {
+            snapshot(entry) = value;
+            if (!Kokkos::isfinite(value)) ++bad;
+          } else if (!Kokkos::isfinite(value) || value != snapshot(entry)) {
+            ++bad;
+          }
+        },
+        Kokkos::Sum<std::int64_t>(changed_or_nonfinite));
+    return changed_or_nonfinite;
+  };
+  const auto initial_nonfinite = snapshot_or_check(true);
+
+  // Build the expected stencil independently of the generator's local bounds.
+  // Normal direction: physical faces. Active transverse directions: one halo.
+  const Real nan_value = std::numeric_limits<Real>::quiet_NaN();
+  for (int d = 0; d < ndim; ++d) {
+    const int il = ib.s - (d != 0);
+    const int iu = ib.e + 1;
+    const int jl = jb.s - ((ndim >= 2) && (d != 1));
+    const int ju = jb.e + (ndim >= 2);
+    const int kl = kb.s - ((ndim == 3) && (d != 2));
+    const int ku = kb.e + (ndim == 3);
+    const auto el = (d == 0) ? TE::F1 : ((d == 1) ? TE::F2 : TE::F3);
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "PoisonCTFluxCandidates", parthenon::DevExecSpace(),
+        kl, ku, jl, ju, il, iu,
+        KOKKOS_LAMBDA(const int k, const int j, const int i) {
+          for (int v = 0; v < nvar; ++v) candidate(el, v, k, j, i) = nan_value;
+        });
+  }
+  Kokkos::fence();
+  CalculateLowOrderFluxesCT(md);
+  Kokkos::fence();
+
+  // Fresh per-block allocation, including independent flux arrays. The reference
+  // uses the current inputs but writes only scratch cons.flux, never live fluxes.
+  parthenon::MeshBlockData<Real> reference_data("ct_candidate_reference");
+  reference_data.Initialize(pmb, std::vector<std::string>{"cons"});
+  auto reference_flux = reference_data.PackVariablesAndFluxes(
+      std::vector<std::string>{"cons"});
+  const Real tolerance = 1.0e-12;
+  bool all_passed = initial_nonfinite == 0;
+  for (int d = 0; d < ndim; ++d) {
+    const int il = ib.s - (d != 0);
+    const int iu = ib.e + 1;
+    const int jl = jb.s - ((ndim >= 2) && (d != 1));
+    const int ju = jb.e + (ndim >= 2);
+    const int kl = kb.s - ((ndim == 3) && (d != 2));
+    const int ku = kb.e + (ndim == 3);
+    const auto el = (d == 0) ? TE::F1 : ((d == 1) ? TE::F2 : TE::F3);
+    Real max_scaled_error = 0.0;
+    std::int64_t nonfinite = 0;
+    std::int64_t nonzero_normal = 0;
+    Kokkos::parallel_reduce(
+        "CheckCTFluxCandidates",
+        Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<3>>(
+            {kl, jl, il}, {ku + 1, ju + 1, iu + 1}),
+        KOKKOS_LAMBDA(const int k, const int j, const int i, Real &max_error,
+                      std::int64_t &bad, std::int64_t &normal_bad) {
+          auto output = reference_flux;
+          for (int v = 0; v < nvar; ++v) output.flux(d + 1, v, k, j, i) = nan_value;
+          ::Riemann<Fluid::ctmhd, RiemannSolver::llf>::Solve(
+              eos, k, j, i, d + 1, prim, output, magnetic(el, 0, k, j, i));
+          for (int v = 0; v < nvar; ++v) {
+            const Real actual = candidate(el, v, k, j, i);
+            const Real expected = output.flux(d + 1, v, k, j, i);
+            if (!Kokkos::isfinite(actual) || !Kokkos::isfinite(expected)) {
+              ++bad;
+              continue;
+            }
+            if (v == IB1 + d && actual != 0.0) ++normal_bad;
+            const Real error = Kokkos::fabs(actual - expected) /
+                Kokkos::fmax(1.0, Kokkos::fmax(Kokkos::fabs(actual),
+                                              Kokkos::fabs(expected)));
+            if (!Kokkos::isfinite(error)) ++bad;
+            else max_error = Kokkos::fmax(max_error, error);
+          }
+        },
+        Kokkos::Max<Real>(max_scaled_error), Kokkos::Sum<std::int64_t>(nonfinite),
+        Kokkos::Sum<std::int64_t>(nonzero_normal));
+    const std::int64_t count =
+        static_cast<std::int64_t>(iu - il + 1) * (ju - jl + 1) * (ku - kl + 1);
+    const bool passed = nonfinite == 0 && nonzero_normal == 0 &&
+                        max_scaled_error <= tolerance;
+    all_passed = all_passed && passed;
+    std::ostringstream message;
+    message << std::scientific << std::setprecision(16)
+            << "[CT candidate diagnostic] rank=" << parthenon::Globals::my_rank
+            << " stage=" << stage << " ndim=" << ndim << " direction=" << d + 1
+            << " faces_checked=" << count << " components=" << nvar
+            << " max_scaled_error=" << max_scaled_error << " tolerance=" << tolerance
+            << " nonfinite=" << nonfinite << " nonzero_normal_fluxes=" << nonzero_normal
+            << " status=" << (passed ? "PASS" : "FAIL");
+    std::cout << message.str() << std::endl;
+  }
+  const auto changed = snapshot_or_check(false);
+  all_passed = all_passed && changed == 0;
+  std::cout << "[CT candidate preservation] rank=" << parthenon::Globals::my_rank
+            << " stage=" << stage << " entries_checked=" << entries
+            << " initial_nonfinite=" << initial_nonfinite
+            << " changed_or_nonfinite=" << changed
+            << " status=" << ((initial_nonfinite == 0 && changed == 0) ? "PASS" : "FAIL")
+            << std::endl;
+  PARTHENON_REQUIRE(all_passed, "CT low-order candidate diagnostic failed.");
+  return TaskStatus::complete;
+}
+
 // diagnostic only -- checking if predicted stage update
 // is actually equal to the real stage update value
 TaskStatus CompareCTTrialState(MeshData<Real> *mu0, const int stage)
@@ -745,14 +1048,18 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
 
   // Initialize from the MeshBlock, not its live MeshBlockData: even a non-shallow
   // copy of MeshBlockData shares OneCopy fields. This allocates independent prim,
-  // cons, and associated cons flux storage without registering another live stage.
+  // cons, associated cons fluxes, and candidate face storage without registering
+  // another live stage or touching the live candidate field.
   parthenon::MeshBlockData<Real> scratch("ct_llf_test");
-  scratch.Initialize(pmb, std::vector<std::string>{"prim", "cons"});
+  scratch.Initialize(pmb, std::vector<std::string>{"prim", "cons", "ct_fofc_low_flux"});
 
   auto prim = scratch.PackVariables(std::vector<std::string>{"prim"});
   auto cons = scratch.PackVariablesAndFluxes(std::vector<std::string>{"cons"});
+  auto low_flux =
+      scratch.PackVariables(std::vector<std::string>{"ct_fofc_low_flux"});
   const int num_vars = cons.GetDim(4);
-  PARTHENON_REQUIRE(prim.GetDim(4) == num_vars && num_vars >= IB3 + 1,
+  PARTHENON_REQUIRE(prim.GetDim(4) == num_vars && low_flux.GetDim(4) == num_vars &&
+                        num_vars >= IB3 + 1,
                     "CT LLF self-test requires matching physical/scalar variable packs.");
 
   const auto ib = pmb->cellbounds.GetBoundsI(IndexDomain::interior);
@@ -807,15 +1114,19 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
 
   Kokkos::View<Real ***, parthenon::DevMemSpace> measured(
       "ct_llf_test_fluxes", NUM_CASES, 3, num_vars);
+  Kokkos::View<Real ***, parthenon::DevMemSpace> adapter_measured(
+      "ct_llf_test_adapter_fluxes", NUM_CASES, 3, num_vars);
   // One device work item intentionally reuses the same two scratch cells. Running
   // cases concurrently would race on these packs. No live simulation data is used.
   Kokkos::parallel_for(
       "TestCTLLFFluxes", Kokkos::RangePolicy<parthenon::DevExecSpace>(0, 1),
       KOKKOS_LAMBDA(const int /*unused*/) {
         auto test_cons = cons;
+        CTFaceFluxOutput face_output{low_flux};
         for (int c = 0; c < NUM_CASES; ++c) {
           for (int d = 0; d < 3; ++d) {
             const int ivx = IV1 + d;
+            const auto face_element = (d == 0) ? TE::F1 : ((d == 1) ? TE::F2 : TE::F3);
             const int kl = k - (d == 2);
             const int jl = j - (d == 1);
             const int il = i - (d == 0);
@@ -823,6 +1134,7 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
               prim(v, kl, jl, il) = states(c, 0, v);
               prim(v, k, j, i) = states(c, 1, v);
               test_cons.flux(ivx, v, k, j, i) = nan_value;
+              low_flux(face_element, v, k, j, i) = nan_value;
             }
             for (int t = 0; t < 3; ++t) {
               const int global_component = (d + t) % 3;
@@ -834,6 +1146,8 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
 
             ::Riemann<Fluid::ctmhd, RiemannSolver::llf>::Solve(
                 eos, k, j, i, ivx, prim, test_cons, b_normal);
+            ::Riemann<Fluid::ctmhd, RiemannSolver::llf>::Solve(
+                eos, k, j, i, ivx, prim, face_output, b_normal);
 
             // Return fluxes to normal/tangent ordering for reference and cyclic checks.
             for (int v = 0; v < num_vars; ++v) {
@@ -841,6 +1155,9 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
               if (v >= IM1 && v <= IM3) global_v = IM1 + (d + v - IM1) % 3;
               if (v >= IB1 && v <= IB3) global_v = IB1 + (d + v - IB1) % 3;
               measured(c, d, v) = test_cons.flux(ivx, global_v, k, j, i);
+              // Read the actual face field, not the adapter: otherwise the same
+              // wrong direction mapping in writing and reading could cancel out.
+              adapter_measured(c, d, v) = low_flux(face_element, global_v, k, j, i);
             }
           }
         }
@@ -850,6 +1167,8 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
   Kokkos::fence();
   const auto measured_host =
       Kokkos::create_mirror_view_and_copy(parthenon::HostMemSpace(), measured);
+  const auto adapter_measured_host =
+      Kokkos::create_mirror_view_and_copy(parthenon::HostMemSpace(), adapter_measured);
 
   bool all_passed = true;
   for (int c = 0; c < NUM_CASES; ++c) {
@@ -872,8 +1191,11 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
     Real max_scaled_error = 0.0;
     Real max_cyclic_error = 0.0;
     Real max_override_error = 0.0;
+    Real max_adapter_error = 0.0;
     int nonfinite = 0;
+    int adapter_nonfinite = 0;
     int nonzero_normal_fluxes = 0;
+    int adapter_nonzero_normal_fluxes = 0;
 
     for (int d = 0; d < 3; ++d) {
       for (int v = 0; v < num_vars; ++v) {
@@ -886,6 +1208,18 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
           expected = reference_mass_flux * states_host(c, negative_case ? 1 : 0, v);
         }
         const Real actual = measured_host(c, d, v);
+        const Real adapted = adapter_measured_host(c, d, v);
+        if (!std::isfinite(adapted)) {
+          ++adapter_nonfinite;
+        } else {
+          if (v == IB1 && adapted != 0.0) ++adapter_nonzero_normal_fluxes;
+          if (std::isfinite(actual)) {
+            const Real adapter_scale =
+                std::max(1.0, std::max(std::abs(actual), std::abs(adapted)));
+            max_adapter_error = std::max(
+                max_adapter_error, std::abs(adapted - actual) / adapter_scale);
+          }
+        }
         if (!std::isfinite(actual) || !std::isfinite(expected)) {
           ++nonfinite;
           continue;
@@ -919,6 +1253,8 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
       }
     }
     passed = passed && nonfinite == 0 && nonzero_normal_fluxes == 0 &&
+             adapter_nonfinite == 0 && adapter_nonzero_normal_fluxes == 0 &&
+             max_adapter_error <= tolerance &&
              max_scaled_error <= tolerance && max_cyclic_error <= tolerance &&
              max_override_error <= tolerance;
     all_passed = all_passed && passed;
@@ -930,9 +1266,12 @@ TaskStatus TestCTLLFFluxes(MeshData<Real> *md) {
             << " max_scaled_error=" << max_scaled_error
             << " max_cyclic_scaled_error=" << max_cyclic_error
             << " max_override_scaled_error=" << max_override_error
+            << " max_adapter_scaled_error=" << max_adapter_error
             << " reference_mass_flux=" << reference_mass_flux
             << " nonfinite=" << nonfinite
+            << " adapter_nonfinite=" << adapter_nonfinite
             << " nonzero_normal_fluxes=" << nonzero_normal_fluxes
+            << " adapter_nonzero_normal_fluxes=" << adapter_nonzero_normal_fluxes
             << " tolerance=" << tolerance << " status=" << (passed ? "PASS" : "FAIL");
     std::cout << message.str() << std::endl;
   }
