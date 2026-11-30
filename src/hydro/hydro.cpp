@@ -993,6 +993,14 @@ std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
         {Metadata::Edge, Metadata::Derived, Metadata::OneCopy});
     pkg->AddField("ct_fofc_low_emf", low_emf_m);
 
+    Metadata face_selected_m(
+        {Metadata::Face, Metadata::Derived, Metadata::OneCopy});
+    pkg->AddField("ct_fofc_face_selected", face_selected_m);
+
+    Metadata edge_selected_m(
+        {Metadata::Edge, Metadata::Derived, Metadata::OneCopy});
+    pkg->AddField("ct_fofc_edge_selected", edge_selected_m);
+
   }
 
   if (fluid == Fluid::ctmhd || fluid == Fluid::ucthlldmhd) {

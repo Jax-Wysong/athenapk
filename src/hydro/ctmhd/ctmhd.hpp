@@ -43,8 +43,19 @@ TaskStatus AssembleLowOrderCornerEMFCT(MeshData<Real> *md);
 
 TaskStatus ResetCTTroubledFlags(MeshData<Real> *md);
 
+TaskStatus ResetCTSelectionMasks(MeshData<Real> *md);
+
+TaskStatus SelectCTFallbackFaces(MeshData<Real> *md);
+
+// Fill one flag ghost layer from interior periodic images, including corners.
+// Restricted to one uniform block with periodic boundaries in active directions.
+TaskStatus FillSelfPeriodicCTTroubledFlags(MeshData<Real> *md);
+
 // Synthetic flag lifecycle only; leaves flag workspace cleared for real detection.
 TaskStatus TestCTTroubledFlags(MeshData<Real> *md, const int stage);
+
+// Forced periodic flag patterns and face masks; leaves workspace cleared.
+TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage);
 
 // Single-block flux/EMF diagnostic: coverage/reference and production preservation.
 TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage);

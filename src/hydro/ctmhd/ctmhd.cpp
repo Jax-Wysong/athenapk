@@ -262,31 +262,69 @@ void center_Mag_Field(MeshData<Real> *md) {
 
 TaskStatus ResetCTTroubledFlags(MeshData<Real> *md)
 {
-  auto troubled_pack =
-      md->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
-
-
-
-  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::entire);
-  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::entire);
-  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::entire);
-
-
-
-
-  parthenon::par_for(
-      DEFAULT_LOOP_PATTERN, "Reset CT troubled flags", parthenon::DevExecSpace(), 0,
-      troubled_pack.GetDim(5) - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
-      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
-
-        troubled_pack(b, 0, k, j, i) = 0.0;
-      });
-
-  return TaskStatus::complete;
-
+  // This native utility fills cell-centered pack entries, including ghosts.
+  return parthenon::Update::SetDataToConstant(
+      std::vector<std::string>{"ct_fofc_troubled"}, md, Real(0.0));
 }
 
-TaskStatus TestCTTroubledFlags(MeshData<Real> *md, const int stage) {
+TaskStatus ResetCTSelectionMasks(MeshData<Real> *md)
+{
+  // Fill the complete allocated fields: all stored orientations, ghosts, and
+  // padding. Unlike cell-pack indexing, this also covers staggered endpoints.
+  // These dense workspace arrays exist even for inactive physical orientations.
+  for (int b = 0; b < md->NumBlocks(); ++b) {
+    auto &block = md->GetBlockData(b);
+    Kokkos::deep_copy(block->Get("ct_fofc_face_selected").data, Real(0.0));
+    Kokkos::deep_copy(block->Get("ct_fofc_edge_selected").data, Real(0.0));
+  }
+  return TaskStatus::complete;
+}
+
+TaskStatus FillSelfPeriodicCTTroubledFlags(MeshData<Real> *md)
+{
+  PARTHENON_REQUIRE(md->NumBlocks() == 1,
+                    "CT self-periodic flag halo requires a single-block MeshData.");
+  auto pmb = md->GetBlockData(0)->GetBlockPointer();
+  PARTHENON_REQUIRE(pmb->pmy_mesh->nbtotal == 1 && !pmb->pmy_mesh->multilevel,
+                    "CT self-periodic flag halo requires a single uniform mesh block.");
+  const int ndim = pmb->pmy_mesh->ndim;
+  for (int d = 0; d < ndim; ++d) {
+    PARTHENON_REQUIRE(
+        pmb->boundary_flag[2 * d] == parthenon::BoundaryFlag::periodic &&
+            pmb->boundary_flag[2 * d + 1] == parthenon::BoundaryFlag::periodic,
+        "CT self-periodic flag halo requires periodic active directions.");
+  }
+
+  auto flags = md->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+  const auto ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  const auto jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  const auto kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+  const int j_pad = (ndim >= 2) ? 1 : 0;
+  const int k_pad = (ndim >= 3) ? 1 : 0;
+
+  // All sources are interior cells, so face/edge/corner ghosts can be populated
+  // in one pass without reading another ghost or modifying an interior flag.
+  // Only the one-cell shell required by selection is filled; deeper ghosts stay
+  // untouched. Refresh this shell after each detection pass, not just once/stage.
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "Fill self-periodic CT troubled flags",
+      parthenon::DevExecSpace(), 0, flags.GetDim(5) - 1,
+      kb.s - k_pad, kb.e + k_pad, jb.s - j_pad, jb.e + j_pad, ib.s - 1, ib.e + 1,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        if (i >= ib.s && i <= ib.e && j >= jb.s && j <= jb.e &&
+            k >= kb.s && k <= kb.e) {
+          return;
+        }
+        const int ii = (i < ib.s) ? ib.e : ((i > ib.e) ? ib.s : i);
+        const int jj = (j < jb.s) ? jb.e : ((j > jb.e) ? jb.s : j);
+        const int kk = (k < kb.s) ? kb.e : ((k > kb.e) ? kb.s : k);
+        flags(b, 0, k, j, i) = flags(b, 0, kk, jj, ii);
+      });
+  return TaskStatus::complete;
+}
+
+TaskStatus TestCTTroubledFlags(MeshData<Real> *md, const int stage)
+{
   auto flags = md->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
   const auto ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
   const auto jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
@@ -396,6 +434,343 @@ TaskStatus TestCTTroubledFlags(MeshData<Real> *md, const int stage) {
             << " classification_mismatches=" << classification_mismatches
             << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
   PARTHENON_REQUIRE(passed, "CT troubled-flag lifecycle self-test failed.");
+  return TaskStatus::complete;
+}
+
+TaskStatus SelectCTFallbackFaces(MeshData<Real> *md)
+{
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  const int ndim = pmb->pmy_mesh->ndim;
+
+  auto troubled_cell_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+
+  auto selected_face_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_face_selected"});
+
+
+
+  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+
+
+
+
+  const int j_pad = (ndim >= 2) ? 1 : 0;
+  const int k_pad = (ndim >= 3) ? 1 : 0;
+
+  const int ibs = ib.s;
+  const int ibe = ib.e + 1;
+  const int jbs = jb.s - j_pad;
+  const int jbe = jb.e + j_pad;
+  const int kbs = kb.s - k_pad;
+  const int kbe = kb.e + k_pad;
+
+
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "CT fofc face selection F1", parthenon::DevExecSpace(), 0,
+      selected_face_pack.GetDim(5) - 1, kbs, kbe, jbs, jbe, ibs, ibe,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        const bool needs_fallback =
+            troubled_cell_pack(b, 0, k, j, i - 1) != 0.0 ||
+            troubled_cell_pack(b, 0, k, j, i) != 0.0;
+
+        if (needs_fallback) {
+          selected_face_pack(b, TE::F1, 0, k, j, i) = 1.0;
+        }
+      });
+
+  if (ndim >=2){
+
+    const int ibs = ib.s - 1;
+    const int ibe = ib.e + 1;
+    const int jbs = jb.s;
+    const int jbe = jb.e + 1;
+    const int kbs = kb.s - k_pad;
+    const int kbe = kb.e + k_pad;
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT fofc face selection F2", parthenon::DevExecSpace(), 0,
+        selected_face_pack.GetDim(5) - 1, kbs, kbe, jbs, jbe, ibs, ibe,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const bool needs_fallback =
+              troubled_cell_pack(b, 0, k, j - 1, i) != 0.0 ||
+              troubled_cell_pack(b, 0, k, j, i) != 0.0;
+
+          if (needs_fallback) {
+            selected_face_pack(b, TE::F2, 0, k, j, i) = 1.0;
+          }
+        });
+      }
+
+  if (ndim >2){
+
+    const int ibs = ib.s - 1;
+    const int ibe = ib.e + 1;
+    const int jbs = jb.s - 1;
+    const int jbe = jb.e + 1;
+    const int kbs = kb.s;
+    const int kbe = kb.e + 1;
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT fofc face selection F3", parthenon::DevExecSpace(), 0,
+        selected_face_pack.GetDim(5) - 1, kbs, kbe, jbs, jbe, ibs, ibe,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const bool needs_fallback =
+              troubled_cell_pack(b, 0, k - 1, j, i) != 0.0 ||
+              troubled_cell_pack(b, 0, k, j, i) != 0.0;
+
+          if (needs_fallback) {
+            selected_face_pack(b, TE::F3, 0, k, j, i) = 1.0;
+          }
+        });
+      }
+  return TaskStatus::complete;
+
+}
+
+namespace {
+
+// Independent analytic reference: modulo wrapping, not reads of generated ghosts
+// or selections. Keep this diagnostic object device-copyable (no string members).
+struct CTFaceSelectionPattern {
+  int is, js, ks, nx, ny, nz;
+  int si, sj, sk;
+  int mode = 0;       // 0: empty, 1: single cell, 2: checkerboard, 3: all cells.
+  bool extra = false; // Union with the upper-corner cell for expansion checks.
+
+  KOKKOS_INLINE_FUNCTION
+  bool operator()(int k, int j, int i) const {
+    i = is + ((i - is) % nx + nx) % nx;
+    j = js + ((j - js) % ny + ny) % ny;
+    k = ks + ((k - ks) % nz + nz) % nz;
+    const bool base = mode == 3 || (mode == 1 && i == si && j == sj && k == sk) ||
+                      (mode == 2 && (i - is + j - js + k - ks) % 2 == 0);
+    return base || (extra && i == is + nx - 1 && j == js + ny - 1 && k == ks + nz - 1);
+  }
+};
+
+} // namespace
+
+TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage) {
+  PARTHENON_REQUIRE(md->NumBlocks() == 1,
+                    "CT face-selection diagnostic requires single-block MeshData.");
+  auto pmb = md->GetBlockData(0)->GetBlockPointer();
+  PARTHENON_REQUIRE(pmb->pmy_mesh->nbtotal == 1 && !pmb->pmy_mesh->multilevel,
+                    "CT face-selection diagnostic requires a uniform single block.");
+  const int ndim = pmb->pmy_mesh->ndim;
+  for (int d = 0; d < ndim; ++d) {
+    PARTHENON_REQUIRE(
+        pmb->boundary_flag[2 * d] == parthenon::BoundaryFlag::periodic &&
+            pmb->boundary_flag[2 * d + 1] == parthenon::BoundaryFlag::periodic,
+        "CT face-selection diagnostic requires periodic active directions.");
+  }
+  auto block = md->GetBlockData(0);
+  auto flags = block->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+  auto faces = block->PackVariables(std::vector<std::string>{"ct_fofc_face_selected"});
+  const auto ib = block->GetBoundsI(IndexDomain::interior);
+  const auto jb = block->GetBoundsJ(IndexDomain::interior);
+  const auto kb = block->GetBoundsK(IndexDomain::interior);
+  const auto ie = block->GetBoundsI(IndexDomain::entire);
+  const auto je = block->GetBoundsJ(IndexDomain::entire);
+  const auto ke = block->GetBoundsK(IndexDomain::entire);
+  const int jp = ndim >= 2 ? 1 : 0;
+  const int kp = ndim >= 3 ? 1 : 0;
+  CTFaceSelectionPattern base{ib.s,
+                              jb.s,
+                              kb.s,
+                              ib.e - ib.s + 1,
+                              jb.e - jb.s + 1,
+                              kb.e - kb.s + 1,
+                              (ib.s + ib.e) / 2,
+                              (jb.s + jb.e) / 2,
+                              (kb.s + kb.e) / 2};
+
+  // Check every logical entry of a field, including stored inactive orientations
+  // and padding. Decode indices instead of assuming a contiguous spatial layout.
+  using SelectionArray = decltype(block->Get("ct_fofc_face_selected").data);
+  auto count_nonzero = [&](const SelectionArray data) {
+    Kokkos::Array<int, 7> dims;
+    for (int q = 0; q < 7; ++q)
+      dims[q] = data.GetDim(q + 1);
+    std::int64_t bad = 0;
+    Kokkos::parallel_reduce(
+        "CheckResetCTSelectionAllocation",
+        Kokkos::RangePolicy<parthenon::DevExecSpace, Kokkos::IndexType<std::int64_t>>(
+            0, data.size()),
+        KOKKOS_LAMBDA(std::int64_t linear, std::int64_t &mismatches) {
+          int index[7];
+          for (int q = 0; q < 7; ++q) {
+            index[q] = linear % dims[q];
+            linear /= dims[q];
+          }
+          const Real value =
+              data(index[6], index[5], index[4], index[3], index[2], index[1], index[0]);
+          if (!Kokkos::isfinite(value) || value != 0.0) ++mismatches;
+        },
+        Kokkos::Sum<std::int64_t>(bad));
+    return bad;
+  };
+
+  auto seed_flags = [&](const CTFaceSelectionPattern pattern) {
+    // Sentinel 7 in deeper ghosts must survive the one-layer halo fill unchanged.
+    Kokkos::deep_copy(block->Get("ct_fofc_troubled").data, Real(7.0));
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "SeedCTPeriodicSelectionPattern", parthenon::DevExecSpace(),
+        kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
+        KOKKOS_LAMBDA(const int k, const int j, const int i) {
+          flags(0, k, j, i) = pattern(k, j, i) ? 1.0 : 0.0;
+        });
+    Kokkos::fence();
+    FillSelfPeriodicCTTroubledFlags(md);
+    Kokkos::fence();
+  };
+  auto check_halo = [&](const CTFaceSelectionPattern pattern) {
+    std::int64_t bad = 0;
+    Kokkos::parallel_reduce(
+        "CheckCTPeriodicSelectionHalo",
+        Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<3>>(
+            {ke.s, je.s, ie.s}, {ke.e + 1, je.e + 1, ie.e + 1}),
+        KOKKOS_LAMBDA(const int k, const int j, const int i, std::int64_t &mismatches) {
+          const bool shell = i >= ib.s - 1 && i <= ib.e + 1 && j >= jb.s - jp &&
+                             j <= jb.e + jp && k >= kb.s - kp && k <= kb.e + kp;
+          const Real expected = shell ? (pattern(k, j, i) ? 1.0 : 0.0) : 7.0;
+          if (!Kokkos::isfinite(flags(0, k, j, i)) || flags(0, k, j, i) != expected)
+            ++mismatches;
+        },
+        Kokkos::Sum<std::int64_t>(bad));
+    return bad;
+  };
+  auto check_faces = [&](const CTFaceSelectionPattern pattern) {
+    std::int64_t total = 0;
+    for (int d = 0; d < ndim; ++d) {
+      const auto el = d == 0 ? TE::F1 : (d == 1 ? TE::F2 : TE::F3);
+      const auto fi = block->GetBoundsI(IndexDomain::entire, el);
+      const auto fj = block->GetBoundsJ(IndexDomain::entire, el);
+      const auto fk = block->GetBoundsK(IndexDomain::entire, el);
+      std::int64_t bad = 0;
+      Kokkos::parallel_reduce(
+          "CheckCTPeriodicFaceSelections",
+          Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<3>>(
+              {fk.s, fj.s, fi.s}, {fk.e + 1, fj.e + 1, fi.e + 1}),
+          KOKKOS_LAMBDA(const int k, const int j, const int i, std::int64_t &mismatches) {
+            const bool covered = i >= ib.s - (d != 0) && i <= ib.e + 1 &&
+                                 j >= jb.s - ((ndim >= 2) && d != 1) && j <= jb.e + jp &&
+                                 k >= kb.s - ((ndim >= 3) && d != 2) && k <= kb.e + kp;
+            const bool selected =
+                covered &&
+                (pattern(k, j, i) || pattern(k - (d == 2), j - (d == 1), i - (d == 0)));
+            const Real expected = selected ? 1.0 : 0.0;
+            if (!Kokkos::isfinite(faces(el, 0, k, j, i)) ||
+                faces(el, 0, k, j, i) != expected)
+              ++mismatches;
+          },
+          Kokkos::Sum<std::int64_t>(bad));
+      total += bad;
+    }
+    return total;
+  };
+
+  std::vector<CTFaceSelectionPattern> patterns;
+  std::vector<std::string> names;
+  auto add = [&](const std::string &name, const CTFaceSelectionPattern pattern) {
+    names.push_back(name);
+    patterns.push_back(pattern);
+  };
+  add("empty", base);
+  base.mode = 1;
+  add("interior", base);
+  for (int d = 0; d < ndim; ++d) {
+    auto low = base;
+    auto high = base;
+    if (d == 0) {
+      low.si = ib.s;
+      high.si = ib.e;
+    }
+    if (d == 1) {
+      low.sj = jb.s;
+      high.sj = jb.e;
+    }
+    if (d == 2) {
+      low.sk = kb.s;
+      high.sk = kb.e;
+    }
+    add("lower_x" + std::to_string(d + 1), low);
+    add("upper_x" + std::to_string(d + 1), high);
+  }
+  auto corner = base;
+  corner.si = ib.s;
+  corner.sj = jb.s;
+  corner.sk = kb.s;
+  add("lower_corner", corner);
+  corner.si = ib.e;
+  corner.sj = jb.e;
+  corner.sk = kb.e;
+  add("upper_corner", corner);
+  corner.si = ib.s;
+  add("mixed_corner", corner);
+  base.mode = 2;
+  add("checkerboard", base);
+  base.mode = 3;
+  add("all", base);
+
+  bool all_passed = true;
+  for (std::size_t c = 0; c < patterns.size(); ++c) {
+    const auto pattern = patterns[c];
+    Kokkos::deep_copy(block->Get("ct_fofc_face_selected").data, Real(7.0));
+    Kokkos::deep_copy(block->Get("ct_fofc_edge_selected").data, Real(7.0));
+    ResetCTSelectionMasks(md);
+    const auto reset_bad = count_nonzero(block->Get("ct_fofc_face_selected").data) +
+                           count_nonzero(block->Get("ct_fofc_edge_selected").data);
+    seed_flags(pattern);
+    auto halo_bad = check_halo(pattern);
+    SelectCTFallbackFaces(md);
+    Kokkos::fence();
+    const auto face_bad = check_faces(pattern);
+    SelectCTFallbackFaces(md);
+    Kokkos::fence();
+    const auto repeat_bad = check_faces(pattern);
+
+    // Deliberately clear input flags to test that selection has no clearing else.
+    // This synthetic stress check is stronger than the monotonic real flag flow.
+    auto empty = pattern;
+    empty.mode = 0;
+    empty.extra = false;
+    seed_flags(empty);
+    halo_bad += check_halo(empty);
+    SelectCTFallbackFaces(md);
+    Kokkos::fence();
+    const auto persistence_bad = check_faces(pattern);
+
+    auto extra_only = empty;
+    extra_only.extra = true;
+    seed_flags(extra_only);
+    halo_bad += check_halo(extra_only);
+    SelectCTFallbackFaces(md);
+    Kokkos::fence();
+    auto expanded = pattern;
+    expanded.extra = true;
+    const auto expansion_bad = check_faces(expanded);
+    const auto edge_bad = count_nonzero(block->Get("ct_fofc_edge_selected").data);
+    ResetCTSelectionMasks(md);
+    const auto final_reset_bad = count_nonzero(block->Get("ct_fofc_face_selected").data) +
+                                 count_nonzero(block->Get("ct_fofc_edge_selected").data);
+    const bool passed = reset_bad == 0 && halo_bad == 0 && face_bad == 0 &&
+                        repeat_bad == 0 && persistence_bad == 0 && expansion_bad == 0 &&
+                        edge_bad == 0 && final_reset_bad == 0;
+    all_passed = all_passed && passed;
+    std::cout << "[CT face selection] rank=" << parthenon::Globals::my_rank
+              << " stage=" << stage << " ndim=" << ndim << " case=" << names[c]
+              << " reset_mismatches=" << reset_bad << " halo_mismatches=" << halo_bad
+              << " face_mismatches=" << face_bad << " repeat_mismatches=" << repeat_bad
+              << " persistence_mismatches=" << persistence_bad
+              << " expansion_mismatches=" << expansion_bad << " edge_changes=" << edge_bad
+              << " final_reset_mismatches=" << final_reset_bad
+              << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
+  }
+  ResetCTTroubledFlags(md);
+  ResetCTSelectionMasks(md);
+  Kokkos::fence();
+  PARTHENON_REQUIRE(all_passed, "CT periodic halo/face-selection diagnostic failed.");
   return TaskStatus::complete;
 }
 
@@ -673,7 +1048,8 @@ TaskStatus AssembleLowOrderCornerEMFCT(MeshData<Real> *md)
   return TaskStatus::complete;
 }
 
-TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage) {
+TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage)
+{
   auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
   auto pkg = pmb->packages.Get("Hydro");
   PARTHENON_REQUIRE(pkg->Param<Fluid>("fluid") == Fluid::ctmhd &&
