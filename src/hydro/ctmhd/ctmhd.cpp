@@ -528,6 +528,77 @@ TaskStatus SelectCTFallbackFaces(MeshData<Real> *md)
 
 }
 
+TaskStatus SelectCTFallbackEdges(MeshData<Real> *md)
+{
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  const int ndim = pmb->pmy_mesh->ndim;
+  if (ndim == 1) return TaskStatus::complete;
+
+  auto selected_face_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_face_selected"});
+
+  auto selected_edge_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_edge_selected"});
+
+
+
+  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+
+
+  // Ez edge
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "CT fofc edge selection Ez - TE::E3", parthenon::DevExecSpace(), 0,
+      selected_face_pack.GetDim(5) - 1, kb.s, kb.e, jb.s, jb.e + 1, ib.s, ib.e + 1,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        const bool needs_fallback =
+            selected_face_pack(b, TE::F1, 0, k, j - 1, i) != 0.0 ||
+            selected_face_pack(b, TE::F1, 0, k, j,     i) != 0.0 ||
+            selected_face_pack(b, TE::F2, 0, k, j, i - 1) != 0.0 ||
+            selected_face_pack(b, TE::F2, 0, k, j, i    ) != 0.0;
+
+        if (needs_fallback) {
+          selected_edge_pack(b, TE::E3, 0, k, j, i) = 1.0;
+        }
+      });
+
+  if (ndim > 2){
+    // Ey edge
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT fofc edge selection Ey - TE::E2", parthenon::DevExecSpace(), 0,
+        selected_face_pack.GetDim(5) - 1, kb.s, kb.e + 1, jb.s, jb.e, ib.s, ib.e + 1,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const bool needs_fallback =
+              selected_face_pack(b, TE::F1, 0, k - 1, j, i) != 0.0 ||
+              selected_face_pack(b, TE::F1, 0, k, j,     i) != 0.0 ||
+              selected_face_pack(b, TE::F3, 0, k, j, i - 1) != 0.0 ||
+              selected_face_pack(b, TE::F3, 0, k, j, i    ) != 0.0;
+
+          if (needs_fallback) {
+            selected_edge_pack(b, TE::E2, 0, k, j, i) = 1.0;
+          }
+        });
+    // Ex edge
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT fofc edge selection Ex - TE::E1", parthenon::DevExecSpace(), 0,
+        selected_face_pack.GetDim(5) - 1, kb.s, kb.e + 1, jb.s, jb.e + 1, ib.s, ib.e,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          const bool needs_fallback =
+              selected_face_pack(b, TE::F2, 0, k - 1, j, i) != 0.0 ||
+              selected_face_pack(b, TE::F2, 0, k, j,     i) != 0.0 ||
+              selected_face_pack(b, TE::F3, 0, k, j - 1, i) != 0.0 ||
+              selected_face_pack(b, TE::F3, 0, k, j, i    ) != 0.0;
+
+          if (needs_fallback) {
+            selected_edge_pack(b, TE::E1, 0, k, j, i) = 1.0;
+          }
+        });
+      }
+  return TaskStatus::complete;
+
+}
+
 namespace {
 
 // Independent analytic reference: modulo wrapping, not reads of generated ghosts
@@ -567,6 +638,7 @@ TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage) {
   auto block = md->GetBlockData(0);
   auto flags = block->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
   auto faces = block->PackVariables(std::vector<std::string>{"ct_fofc_face_selected"});
+  auto edges = block->PackVariables(std::vector<std::string>{"ct_fofc_edge_selected"});
   const auto ib = block->GetBoundsI(IndexDomain::interior);
   const auto jb = block->GetBoundsJ(IndexDomain::interior);
   const auto kb = block->GetBoundsK(IndexDomain::interior);
@@ -670,6 +742,58 @@ TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage) {
     return total;
   };
 
+  // Independent reference: cell incidence for generated face patterns, or the
+  // geometric boundary of one isolated face. Do not read the generated masks
+  // to decide which edges should be selected.
+  auto check_edges = [&](const CTFaceSelectionPattern pattern, const int face_dir,
+                         const int si, const int sj, const int sk) {
+    if (ndim == 1) return count_nonzero(block->Get("ct_fofc_edge_selected").data);
+    std::int64_t total = 0;
+    for (int d = 0; d < 3; ++d) {
+      const auto el = d == 0 ? TE::E1 : (d == 1 ? TE::E2 : TE::E3);
+      const auto ei = block->GetBoundsI(IndexDomain::entire, el);
+      const auto ej = block->GetBoundsJ(IndexDomain::entire, el);
+      const auto ek = block->GetBoundsK(IndexDomain::entire, el);
+      std::int64_t bad = 0;
+      Kokkos::parallel_reduce(
+          "CheckCTEdgeSelections",
+          Kokkos::MDRangePolicy<parthenon::DevExecSpace, Kokkos::Rank<3>>(
+              {ek.s, ej.s, ei.s}, {ek.e + 1, ej.e + 1, ei.e + 1}),
+          KOKKOS_LAMBDA(const int k, const int j, const int i, std::int64_t &mismatches) {
+            const bool active = ndim == 3 || d == 2;
+            const bool physical = active && i >= ib.s && i <= ib.e + (d != 0) &&
+                                  j >= jb.s && j <= jb.e + (d != 1) && k >= kb.s &&
+                                  k <= kb.e + (ndim == 3 && d != 2);
+            bool selected = false;
+            if (physical && face_dir < 0) {
+              // The four cells in the plane perpendicular to this edge.
+              const int a = (d + 1) % 3;
+              const int c = (d + 2) % 3;
+              for (int u = 0; u <= 1; ++u)
+                for (int v = 0; v <= 1; ++v)
+                  selected = selected || pattern(k - u * (a == 2) - v * (c == 2),
+                                                 j - u * (a == 1) - v * (c == 1),
+                                                 i - u * (a == 0) - v * (c == 0));
+            } else if (physical && face_dir != d) {
+              // An edge bounding this face has fixed normal coordinate,
+              // fixed edge-parallel cell index, and either transverse endpoint.
+              const int t = 3 - d - face_dir;
+              const int pos[3] = {i, j, k};
+              const int seed[3] = {si, sj, sk};
+              selected = pos[face_dir] == seed[face_dir] && pos[d] == seed[d] &&
+                         (pos[t] == seed[t] || pos[t] == seed[t] + 1);
+            }
+            const Real expected = selected ? 1.0 : 0.0;
+            if (!Kokkos::isfinite(edges(el, 0, k, j, i)) ||
+                edges(el, 0, k, j, i) != expected)
+              ++mismatches;
+          },
+          Kokkos::Sum<std::int64_t>(bad));
+      total += bad;
+    }
+    return total;
+  };
+
   std::vector<CTFaceSelectionPattern> patterns;
   std::vector<std::string> names;
   auto add = [&](const std::string &name, const CTFaceSelectionPattern pattern) {
@@ -751,12 +875,42 @@ TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage) {
     expanded.extra = true;
     const auto expansion_bad = check_faces(expanded);
     const auto edge_bad = count_nonzero(block->Get("ct_fofc_edge_selected").data);
+
+    // Restore the original pattern for an independent edge lifecycle test.
+    ResetCTSelectionMasks(md);
+    seed_flags(pattern);
+    SelectCTFallbackFaces(md);
+    Kokkos::fence();
+    SelectCTFallbackEdges(md);
+    Kokkos::fence();
+    const auto edge_selection_bad = check_edges(pattern, -1, 0, 0, 0);
+    auto edge_face_bad = check_faces(pattern);
+    SelectCTFallbackEdges(md);
+    Kokkos::fence();
+    const auto edge_repeat_bad = check_edges(pattern, -1, 0, 0, 0);
+
+    // Clear faces, not merely cell flags: retained faces could otherwise hide
+    // an erroneous clearing else in the edge-selection kernel.
+    Kokkos::deep_copy(block->Get("ct_fofc_face_selected").data, Real(0.0));
+    SelectCTFallbackEdges(md);
+    Kokkos::fence();
+    const auto edge_persistence_bad = check_edges(pattern, -1, 0, 0, 0);
+    edge_face_bad += count_nonzero(block->Get("ct_fofc_face_selected").data);
+    seed_flags(expanded);
+    SelectCTFallbackFaces(md);
+    Kokkos::fence();
+    SelectCTFallbackEdges(md);
+    Kokkos::fence();
+    const auto edge_expansion_bad = check_edges(expanded, -1, 0, 0, 0);
+    edge_face_bad += check_faces(expanded);
     ResetCTSelectionMasks(md);
     const auto final_reset_bad = count_nonzero(block->Get("ct_fofc_face_selected").data) +
                                  count_nonzero(block->Get("ct_fofc_edge_selected").data);
-    const bool passed = reset_bad == 0 && halo_bad == 0 && face_bad == 0 &&
-                        repeat_bad == 0 && persistence_bad == 0 && expansion_bad == 0 &&
-                        edge_bad == 0 && final_reset_bad == 0;
+    const bool passed =
+        reset_bad == 0 && halo_bad == 0 && face_bad == 0 && repeat_bad == 0 &&
+        persistence_bad == 0 && expansion_bad == 0 && edge_bad == 0 &&
+        edge_selection_bad == 0 && edge_repeat_bad == 0 && edge_persistence_bad == 0 &&
+        edge_expansion_bad == 0 && edge_face_bad == 0 && final_reset_bad == 0;
     all_passed = all_passed && passed;
     std::cout << "[CT face selection] rank=" << parthenon::Globals::my_rank
               << " stage=" << stage << " ndim=" << ndim << " case=" << names[c]
@@ -764,20 +918,75 @@ TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage) {
               << " face_mismatches=" << face_bad << " repeat_mismatches=" << repeat_bad
               << " persistence_mismatches=" << persistence_bad
               << " expansion_mismatches=" << expansion_bad << " edge_changes=" << edge_bad
+              << " edge_mismatches=" << edge_selection_bad
+              << " edge_repeat_mismatches=" << edge_repeat_bad
+              << " edge_persistence_mismatches=" << edge_persistence_bad
+              << " edge_expansion_mismatches=" << edge_expansion_bad
+              << " face_preservation_mismatches=" << edge_face_bad
               << " final_reset_mismatches=" << final_reset_bad
               << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
+  }
+
+  // A cell pattern selects two faces incident on each bounding edge. Test each
+  // face separately as well, so a missing term in a four-face OR cannot hide.
+  for (int d = 0; d < ndim; ++d) {
+    const auto el = d == 0 ? TE::F1 : (d == 1 ? TE::F2 : TE::F3);
+    for (int location = 0; location < 3 + 2 * (ndim - 1); ++location) {
+      int seed[3] = {(ib.s + ib.e) / 2, (jb.s + jb.e) / 2, (kb.s + kb.e) / 2};
+      const int lower[3] = {ib.s, jb.s, kb.s};
+      const int upper[3] = {ib.e, jb.e, kb.e};
+      if (location == 1) seed[d] = lower[d];
+      if (location == 2) seed[d] = upper[d] + 1;
+      if (location >= 3) {
+        int t = (location - 3) / 2;
+        if (t >= d) ++t;
+        seed[t] = (location - 3) % 2 == 0 ? lower[t] - 1 : upper[t] + 1;
+      }
+      const int si = seed[0], sj = seed[1], sk = seed[2];
+      ResetCTSelectionMasks(md);
+      parthenon::par_for(
+          DEFAULT_LOOP_PATTERN, "SeedCTIsolatedFace", parthenon::DevExecSpace(), sk, sk,
+          sj, sj, si, si, KOKKOS_LAMBDA(const int k, const int j, const int i) {
+            faces(el, 0, k, j, i) = 1.0;
+          });
+      Kokkos::fence();
+      SelectCTFallbackEdges(md);
+      Kokkos::fence();
+      const auto edge_bad = check_edges(base, d, si, sj, sk);
+      // Only the one deliberately seeded face may remain nonzero.
+      int seed_bad = 0;
+      Kokkos::parallel_reduce(
+          "CheckCTIsolatedFacePreserved",
+          Kokkos::RangePolicy<parthenon::DevExecSpace>(0, 1),
+          KOKKOS_LAMBDA(const int unused, int &mismatches) {
+            if (faces(el, 0, sk, sj, si) != 1.0) ++mismatches;
+          },
+          Kokkos::Sum<int>(seed_bad));
+      const auto face_bad =
+          seed_bad + (count_nonzero(block->Get("ct_fofc_face_selected").data) != 1);
+      ResetCTSelectionMasks(md);
+      const auto reset_bad = count_nonzero(block->Get("ct_fofc_face_selected").data) +
+                             count_nonzero(block->Get("ct_fofc_edge_selected").data);
+      const bool passed = edge_bad == 0 && face_bad == 0 && reset_bad == 0;
+      all_passed = all_passed && passed;
+      std::cout << "[CT isolated face selection] rank=" << parthenon::Globals::my_rank
+                << " stage=" << stage << " ndim=" << ndim << " direction=" << d + 1
+                << " location=" << location << " edge_mismatches=" << edge_bad
+                << " face_preservation_mismatches=" << face_bad
+                << " reset_mismatches=" << reset_bad
+                << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
+    }
   }
   ResetCTTroubledFlags(md);
   ResetCTSelectionMasks(md);
   Kokkos::fence();
-  PARTHENON_REQUIRE(all_passed, "CT periodic halo/face-selection diagnostic failed.");
+  PARTHENON_REQUIRE(all_passed,
+                    "CT periodic halo/face/edge-selection diagnostic failed.");
   return TaskStatus::complete;
 }
 
-TaskStatus FirstOrderFluxCorrectCT(
-    MeshData<Real> *mu0, MeshData<Real> *mu1,
-    const Real gam0, const Real gam1, const Real beta_dt)
-{
+TaskStatus FirstOrderFluxCorrectCT(MeshData<Real> *mu0, MeshData<Real> *mu1,
+                                   const Real gam0, const Real gam1, const Real beta_dt) {
   // Predict the source-free FV/CT stage without modifying
   // conserved variables, staggered fields, face fluxes or edge EMFs.
   auto pmb = mu0->GetBlockData(0)->GetBlockPointer();
@@ -795,12 +1004,10 @@ TaskStatus FirstOrderFluxCorrectCT(
       mu1->PackVariablesAndFluxes(std::vector<std::string>{"Bface"});
   auto pkg = pmb->packages.Get("Hydro");
 
-  const auto &trial_pack =
-      mu0->PackVariables(std::vector<std::string>{"ct_fofc_trial"});
+  const auto &trial_pack = mu0->PackVariables(std::vector<std::string>{"ct_fofc_trial"});
 
   const auto &troubled_pack =
-      mu0->PackVariables(
-          std::vector<std::string>{"ct_fofc_troubled"});
+      mu0->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
 
   const bool correct_ct_energy = pkg->Param<bool>("ct_energy_correction");
 
@@ -859,7 +1066,6 @@ TaskStatus FirstOrderFluxCorrectCT(
             << std::endl;
 
   return TaskStatus::complete;
-
 }
 
 // This function generates low order flux candidates

@@ -47,6 +47,8 @@ TaskStatus ResetCTSelectionMasks(MeshData<Real> *md);
 
 TaskStatus SelectCTFallbackFaces(MeshData<Real> *md);
 
+TaskStatus SelectCTFallbackEdges(MeshData<Real> *md);
+
 // Fill one flag ghost layer from interior periodic images, including corners.
 // Restricted to one uniform block with periodic boundaries in active directions.
 TaskStatus FillSelfPeriodicCTTroubledFlags(MeshData<Real> *md);
