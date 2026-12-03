@@ -587,8 +587,10 @@ TaskCollection HydroDriver::MakeTaskCollection(BlockList_t &blocks, int stage) {
           set_flx, Hydro::CTMHD::TestCTTroubledFlags, mu0.get(), stage);
       auto test_faces = tl.AddTask(
           test_flags, Hydro::CTMHD::TestCTFaceSelections, mu0.get(), stage);
+      auto test_replacement = tl.AddTask(
+          test_faces, Hydro::CTMHD::TestCTFallbackReplacement, mu0.get(), stage);
       auto reset_flags = tl.AddTask(
-          test_faces, Hydro::CTMHD::ResetCTTroubledFlags, mu0.get());
+          test_replacement, Hydro::CTMHD::ResetCTTroubledFlags, mu0.get());
 
       update_dep = tl.AddTask(
           reset_flags, Hydro::CTMHD::FirstOrderFluxCorrectCT,

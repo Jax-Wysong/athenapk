@@ -599,6 +599,144 @@ TaskStatus SelectCTFallbackEdges(MeshData<Real> *md)
 
 }
 
+TaskStatus ApplySelectedCTFallback(MeshData<Real> *md)
+{
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  const int ndim = pmb->pmy_mesh->ndim;
+
+
+  auto cons_pack =
+      md->PackVariablesAndFluxes(std::vector<std::string>{"cons"});
+
+  auto low_flux_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_low_flux"});
+
+  auto selected_face_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_face_selected"});
+
+
+
+  IndexRange ib = md->GetBlockData(0)->GetBoundsI(IndexDomain::interior);
+  IndexRange jb = md->GetBlockData(0)->GetBoundsJ(IndexDomain::interior);
+  IndexRange kb = md->GetBlockData(0)->GetBoundsK(IndexDomain::interior);
+
+  const int nvar = cons_pack.GetDim(4);
+
+  // Face replacement
+
+  // F1 face
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "CT fofc face replacement F1", parthenon::DevExecSpace(), 0,
+      selected_face_pack.GetDim(5) - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e + 1,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        if (selected_face_pack(b, TE::F1, 0, k, j, i) != 0.0) {
+          auto &cons = cons_pack(b);
+          const auto &low_flux = low_flux_pack(b);
+
+          for (int n = 0; n < nvar; ++n) {
+            cons.flux(X1DIR, n, k, j, i) =
+                low_flux(TE::F1, n, k, j, i);
+          }
+        }
+      });
+
+  if (ndim >=2){
+    // F2 face
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT fofc face replacement F2", parthenon::DevExecSpace(), 0,
+        selected_face_pack.GetDim(5) - 1, kb.s, kb.e, jb.s, jb.e + 1, ib.s, ib.e,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          if (selected_face_pack(b, TE::F2, 0, k, j, i) != 0.0) {
+            auto &cons = cons_pack(b);
+            const auto &low_flux = low_flux_pack(b);
+
+            for (int n = 0; n < nvar; ++n) {
+              cons.flux(X2DIR, n, k, j, i) =
+                  low_flux(TE::F2, n, k, j, i);
+            }
+          }
+        });
+      }
+
+  if (ndim > 2){
+    // F3 face
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "CT fofc face replacement F3", parthenon::DevExecSpace(), 0,
+        selected_face_pack.GetDim(5) - 1, kb.s, kb.e + 1, jb.s, jb.e, ib.s, ib.e,
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+          if (selected_face_pack(b, TE::F3, 0, k, j, i) != 0.0) {
+            auto &cons = cons_pack(b);
+            const auto &low_flux = low_flux_pack(b);
+
+            for (int n = 0; n < nvar; ++n) {
+              cons.flux(X3DIR, n, k, j, i) =
+                  low_flux(TE::F3, n, k, j, i);
+            }
+          }
+        });
+      }
+// ----------------------------------------------------------------------------------------------
+  // Edge replacement
+  if (ndim == 1) return TaskStatus::complete;
+
+  auto Bface_pack =
+      md->PackVariablesAndFluxes(std::vector<std::string>{"Bface"});
+  auto low_emf_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_low_emf"});
+  auto selected_edge_pack =
+      md->PackVariables(std::vector<std::string>{"ct_fofc_edge_selected"});
+
+  // Ez edge
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, "CT fofc edge replacement Ez - TE::E3", parthenon::DevExecSpace(), 0,
+      selected_face_pack.GetDim(5) - 1, kb.s, kb.e, jb.s, jb.e + 1, ib.s, ib.e + 1,
+      KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        if (selected_edge_pack(b, TE::E3, 0, k, j, i) != 0.0) {
+          auto &Bface = Bface_pack(b);
+          const auto &low_emf = low_emf_pack(b);
+
+          Bface.template flux<parthenon::TopologicalType::Edge>(
+              X3DIR, 0, k, j, i) =
+              low_emf(TE::E3, 0, k, j, i);
+        }
+      });
+
+  if (ndim > 2){
+        // Ey edge
+        parthenon::par_for(
+            DEFAULT_LOOP_PATTERN, "CT fofc edge replacement Ey - TE::E2", parthenon::DevExecSpace(), 0,
+            selected_face_pack.GetDim(5) - 1, kb.s, kb.e + 1, jb.s, jb.e, ib.s, ib.e + 1,
+            KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+              if (selected_edge_pack(b, TE::E2, 0, k, j, i) != 0.0) {
+                auto &Bface = Bface_pack(b);
+                const auto &low_emf = low_emf_pack(b);
+
+                Bface.template flux<parthenon::TopologicalType::Edge>(
+                    X2DIR, 0, k, j, i) =
+                    low_emf(TE::E2, 0, k, j, i);
+              }
+            });
+        // Ex edge
+        parthenon::par_for(
+            DEFAULT_LOOP_PATTERN, "CT fofc edge replacement Ex - TE::E1", parthenon::DevExecSpace(), 0,
+            selected_face_pack.GetDim(5) - 1, kb.s, kb.e + 1, jb.s, jb.e + 1, ib.s, ib.e,
+            KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+              if (selected_edge_pack(b, TE::E1, 0, k, j, i) != 0.0) {
+                auto &Bface = Bface_pack(b);
+                const auto &low_emf = low_emf_pack(b);
+
+                Bface.template flux<parthenon::TopologicalType::Edge>(
+                    X1DIR, 0, k, j, i) =
+                    low_emf(TE::E1, 0, k, j, i);
+              }
+            });
+      }
+
+
+  return TaskStatus::complete;
+
+}
+
 namespace {
 
 // Independent analytic reference: modulo wrapping, not reads of generated ghosts
@@ -982,6 +1120,240 @@ TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage) {
   Kokkos::fence();
   PARTHENON_REQUIRE(all_passed,
                     "CT periodic halo/face/edge-selection diagnostic failed.");
+  return TaskStatus::complete;
+}
+
+namespace {
+
+// Independent analytic inputs for the replacement diagnostic, not the selector.
+struct CTReplacementPattern {
+  int ndim, is, ie, js, je, ks, ke;
+  int mode = 0; // Empty, single face, single edge, checkerboard, all, halo only.
+  int direction = 0, si = 0, sj = 0, sk = 0;
+
+  KOKKOS_INLINE_FUNCTION
+  bool Physical(bool edge, int d, int k, int j, int i) const {
+    const bool active = edge ? (ndim == 3 || (ndim == 2 && d == 2)) : d < ndim;
+    return active && i >= is && i <= ie + (edge ? d != 0 : d == 0) && j >= js &&
+           j <= je + (ndim >= 2 && (edge ? d != 1 : d == 1)) && k >= ks &&
+           k <= ke + (ndim == 3 && (edge ? d != 2 : d == 2));
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  bool Selected(bool edge, int d, int k, int j, int i) const {
+    if (mode == 0) return false;
+    if (mode == 1 || mode == 2)
+      return edge == (mode == 2) && d == direction && i == si && j == sj && k == sk;
+    if (mode == 3) return (i + j + k + d) % 2 == 0;
+    if (mode == 4) return true; // Deliberately select inactive/padding entries too.
+    const bool active = edge ? (ndim == 3 || (ndim == 2 && d == 2)) : d < ndim;
+    return active && !Physical(edge, d, k, j, i);
+  }
+};
+
+KOKKOS_INLINE_FUNCTION
+Real CTReplacementExpected(const CTReplacementPattern &pattern, int role,
+                           std::int64_t linear, const int *index, bool after,
+                           const Kokkos::Array<int, 7> &candidate_dims) {
+  // Roles: cons, Bface, production flux/EMF, candidate flux/EMF, face/edge masks.
+  const int d = index[6], k = index[2], j = index[1], i = index[0];
+  if (role >= 6) return pattern.Selected(role == 7, d, k, j, i) ? 1.0 : 0.0;
+  if (after && (role == 2 || role == 3)) {
+    const bool edge = role == 3;
+    if (pattern.Physical(edge, d, k, j, i) && pattern.Selected(edge, d, k, j, i)) {
+      role += 2;
+      // cons.flux uses CellMemAligned storage; candidates can have an extra
+      // outer padding entry. Match logical coordinates, not flattened offsets.
+      linear = 0;
+      std::int64_t stride = 1;
+      for (int q = 0; q < 7; ++q) {
+        linear += stride * index[q];
+        stride *= candidate_dims[q];
+      }
+    }
+  }
+  // Exact integer-valued doubles, unique by field and logical entry (including
+  // direction, component, and position).
+  return Real(role + 1) * 1000000000.0 + Real(linear);
+}
+
+} // namespace
+
+TaskStatus TestCTFallbackReplacement(MeshData<Real> *md, const int stage) {
+  PARTHENON_REQUIRE(md->NumBlocks() == 1,
+                    "CT replacement diagnostic requires single-block MeshData.");
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  PARTHENON_REQUIRE(pmb->pmy_mesh->nbtotal == 1 && !pmb->pmy_mesh->multilevel,
+                    "CT replacement diagnostic requires a uniform single block.");
+  const int ndim = pmb->pmy_mesh->ndim;
+  const auto ib = md->GetBoundsI(IndexDomain::interior);
+  const auto jb = md->GetBoundsJ(IndexDomain::interior);
+  const auto kb = md->GetBoundsK(IndexDomain::interior);
+
+  // Initialize from MeshBlock, NOT MeshBlockData: even non-shallow copies of
+  // MeshBlockData alias OneCopy fields. Reuse a private scratch stage between
+  // calls, overwriting every logical entry before each case.
+  const std::string scratch_name = "ct_fofc_replacement_test";
+  const std::vector<std::string> fields = {"cons",
+                                           "Bface",
+                                           "ct_fofc_low_flux",
+                                           "ct_fofc_low_emf",
+                                           "ct_fofc_face_selected",
+                                           "ct_fofc_edge_selected"};
+  auto block = pmb->meshblock_data.Add(scratch_name, pmb, fields);
+  MeshData<Real> scratch(scratch_name);
+  scratch.Initialize(parthenon::BlockList_t{pmb}, pmb->pmy_mesh);
+  PARTHENON_REQUIRE(scratch.GetBlockData(0) == block,
+                    "CT replacement scratch container mismatch.");
+  const auto flux_name = block->Get("cons").metadata().GetFluxName();
+  const auto emf_name = block->Get("Bface").metadata().GetFluxName();
+  const std::vector<std::string> arrays = {"cons",
+                                           "Bface",
+                                           flux_name,
+                                           emf_name,
+                                           "ct_fofc_low_flux",
+                                           "ct_fofc_low_emf",
+                                           "ct_fofc_face_selected",
+                                           "ct_fofc_edge_selected"};
+  for (const auto &name : arrays)
+    PARTHENON_REQUIRE(block->Get(name).data.data() !=
+                          md->GetBlockData(0)->Get(name).data.data(),
+                      "CT replacement diagnostic aliases live storage.");
+  // Candidate spatial padding may be larger (CellMemAligned production fluxes),
+  // but logical components/orientations must match and all destinations fit.
+  for (int role = 2; role <= 3; ++role)
+    for (int q = 1; q <= 7; ++q)
+      PARTHENON_REQUIRE(q <= 3 ? block->Get(arrays[role]).data.GetDim(q) <=
+                                     block->Get(arrays[role + 2]).data.GetDim(q)
+                               : block->Get(arrays[role]).data.GetDim(q) ==
+                                     block->Get(arrays[role + 2]).data.GetDim(q),
+                        "CT replacement candidate/destination layouts differ.");
+
+  // Concrete array type avoids CUDA generic enclosing-lambda restrictions.
+  using TestArray = decltype(block->Get("cons").data);
+  auto seed_array = [&](const TestArray data, const int role,
+                        const CTReplacementPattern pattern) {
+    Kokkos::Array<int, 7> dims;
+    for (int q = 0; q < 7; ++q)
+      dims[q] = data.GetDim(q + 1);
+    PARTHENON_REQUIRE(data.size() < 1000000000LL,
+                      "CT replacement synthetic values require small arrays.");
+    Kokkos::parallel_for(
+        "SeedCTReplacementArray",
+        Kokkos::RangePolicy<DevExecSpace, Kokkos::IndexType<std::int64_t>>(0,
+                                                                           data.size()),
+        KOKKOS_LAMBDA(const std::int64_t linear) {
+          auto remaining = linear;
+          int index[7];
+          for (int q = 0; q < 7; ++q) {
+            index[q] = remaining % dims[q];
+            remaining /= dims[q];
+          }
+          data(index[6], index[5], index[4], index[3], index[2], index[1], index[0]) =
+              CTReplacementExpected(pattern, role, linear, index, false, dims);
+        });
+  };
+  auto check_array = [&](const TestArray data, const int role,
+                         const CTReplacementPattern pattern) {
+    Kokkos::Array<int, 7> dims;
+    Kokkos::Array<int, 7> candidate_dims;
+    for (int q = 0; q < 7; ++q)
+      dims[q] = data.GetDim(q + 1);
+    for (int q = 0; q < 7; ++q)
+      candidate_dims[q] = (role == 2 || role == 3)
+                              ? block->Get(arrays[role + 2]).data.GetDim(q + 1)
+                              : dims[q];
+    std::int64_t bad = 0;
+    Kokkos::parallel_reduce(
+        "CheckCTReplacementArray",
+        Kokkos::RangePolicy<DevExecSpace, Kokkos::IndexType<std::int64_t>>(0,
+                                                                           data.size()),
+        KOKKOS_LAMBDA(const std::int64_t linear, std::int64_t &mismatches) {
+          auto remaining = linear;
+          int index[7];
+          for (int q = 0; q < 7; ++q) {
+            index[q] = remaining % dims[q];
+            remaining /= dims[q];
+          }
+          const Real actual =
+              data(index[6], index[5], index[4], index[3], index[2], index[1], index[0]);
+          if (!Kokkos::isfinite(actual) ||
+              actual != CTReplacementExpected(pattern, role, linear, index, true,
+                                              candidate_dims))
+            ++mismatches;
+        },
+        Kokkos::Sum<std::int64_t>(bad));
+    return bad;
+  };
+
+  std::vector<CTReplacementPattern> patterns;
+  std::vector<std::string> names;
+  CTReplacementPattern base{ndim, ib.s, ib.e, jb.s, jb.e, kb.s, kb.e};
+  for (int mode : {0, 3, 4, 5}) {
+    auto pattern = base;
+    pattern.mode = mode;
+    patterns.push_back(pattern);
+    names.push_back(mode == 0   ? "empty"
+                    : mode == 3 ? "checkerboard"
+                    : mode == 4 ? "all"
+                                : "halo_only");
+  }
+  for (int kind = 1; kind <= 2; ++kind) {
+    for (int d = 0; d < 3; ++d) {
+      // In 1D deliberately seed every edge orientation to exercise the guard.
+      if (kind == 1 && d >= ndim) continue;
+      if (kind == 2 && ndim == 2 && d != 2) continue;
+      for (int location = 0; location < 3; ++location) {
+        auto pattern = base;
+        pattern.mode = kind;
+        pattern.direction = d;
+        int seed[3] = {(ib.s + ib.e) / 2, (jb.s + jb.e) / 2, (kb.s + kb.e) / 2};
+        const int lower[3] = {ib.s, jb.s, kb.s};
+        const int upper[3] = {ib.e, jb.e, kb.e};
+        if (location != 0)
+          for (int q = 0; q < ndim; ++q) {
+            const bool staggered = kind == 1 ? q == d : q != d;
+            seed[q] = location == 1 ? lower[q] : upper[q] + staggered;
+          }
+        pattern.si = seed[0];
+        pattern.sj = seed[1];
+        pattern.sk = seed[2];
+        patterns.push_back(pattern);
+        names.push_back(std::string(kind == 1 ? "face_" : "edge_") +
+                        std::to_string(d + 1) + "_location_" + std::to_string(location));
+      }
+    }
+  }
+  bool all_passed = true;
+  for (std::size_t c = 0; c < patterns.size(); ++c) {
+    const auto pattern = patterns[c];
+    for (int role = 0; role < arrays.size(); ++role)
+      seed_array(block->Get(arrays[role]).data, role, pattern);
+    Kokkos::fence();
+    ApplySelectedCTFallback(&scratch);
+    Kokkos::fence();
+    std::array<std::int64_t, 8> bad{};
+    for (int role = 0; role < arrays.size(); ++role)
+      bad[role] = check_array(block->Get(arrays[role]).data, role, pattern);
+    ApplySelectedCTFallback(&scratch);
+    Kokkos::fence();
+    std::int64_t repeat_bad = 0;
+    for (int role = 0; role < arrays.size(); ++role)
+      repeat_bad += check_array(block->Get(arrays[role]).data, role, pattern);
+    const auto state_bad = bad[0] + bad[1];
+    const auto input_bad = bad[4] + bad[5] + bad[6] + bad[7];
+    const bool passed =
+        state_bad == 0 && input_bad == 0 && bad[2] == 0 && bad[3] == 0 && repeat_bad == 0;
+    all_passed = all_passed && passed;
+    std::cout << "[CT fallback replacement] rank=" << parthenon::Globals::my_rank
+              << " stage=" << stage << " ndim=" << ndim << " case=" << names[c]
+              << " flux_mismatches=" << bad[2] << " emf_mismatches=" << bad[3]
+              << " state_mismatches=" << state_bad << " input_mismatches=" << input_bad
+              << " repeat_mismatches=" << repeat_bad
+              << " components=" << block->Get("cons").data.GetDim(4)
+              << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
+  }
+  PARTHENON_REQUIRE(all_passed, "CT fallback replacement diagnostic failed.");
   return TaskStatus::complete;
 }
 
