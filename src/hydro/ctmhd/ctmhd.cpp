@@ -675,7 +675,7 @@ TaskStatus ApplySelectedCTFallback(MeshData<Real> *md)
           }
         });
       }
-// ----------------------------------------------------------------------------------------------
+  // ----------------------------------------------------------------------------------------------
   // Edge replacement
   if (ndim == 1) return TaskStatus::complete;
 
@@ -735,6 +735,99 @@ TaskStatus ApplySelectedCTFallback(MeshData<Real> *md)
 
   return TaskStatus::complete;
 
+}
+
+CTTrialCounts EvaluateCTTrialState(
+    MeshData<Real> *mu0, MeshData<Real> *mu1,
+    const Real gam0, const Real gam1, const Real beta_dt)
+{
+  // Predict the source-free FV/CT stage without modifying
+  // conserved variables, staggered fields, face fluxes or edge EMFs.
+  auto pmb = mu0->GetBlockData(0)->GetBlockPointer();
+  IndexRange ib = pmb->cellbounds.GetBoundsI(IndexDomain::interior);
+  IndexRange jb = pmb->cellbounds.GetBoundsJ(IndexDomain::interior);
+  IndexRange kb = pmb->cellbounds.GetBoundsK(IndexDomain::interior);
+
+  const auto &mu0_cons_pack =
+      mu0->PackVariablesAndFluxes(std::vector<std::string>{"cons"});
+  const auto &mu1_cons_pack = mu1->PackVariables(std::vector<std::string>{"cons"});
+
+  const auto &mu0_Bface_pack =
+      mu0->PackVariablesAndFluxes(std::vector<std::string>{"Bface"});
+  const auto &mu1_Bface_pack =
+      mu1->PackVariablesAndFluxes(std::vector<std::string>{"Bface"});
+  auto pkg = pmb->packages.Get("Hydro");
+
+  const bool ct_fofc_diagnostics = pkg->Param<bool>("ct_fofc_diagnostics");
+  parthenon::MeshBlockPack<parthenon::VariablePack<Real>> trial_pack;
+  if (ct_fofc_diagnostics) {
+    trial_pack =
+        mu0->PackVariables(std::vector<std::string>{"ct_fofc_trial"});
+  }
+
+  const auto &troubled_pack =
+      mu0->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+
+  const bool correct_ct_energy = pkg->Param<bool>("ct_energy_correction");
+
+  const int ndim = pmb->pmy_mesh->ndim;
+
+  constexpr int NVAR = IB3 + 1; // Eight physical CT-MHD components, no GLM psi.
+  CTTrialCounts counts;
+
+    Kokkos::parallel_reduce(
+        "DiagnoseCTTrialState",
+        Kokkos::MDRangePolicy<Kokkos::Rank<4>>(
+            DevExecSpace(), {0, kb.s, jb.s, ib.s},
+            {mu0_cons_pack.GetDim(5), kb.e + 1, jb.e + 1, ib.e + 1},
+            {1, 1, 1, ib.e + 1 - ib.s}),
+        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i,
+                      std::int64_t &llocal_invalid, std::int64_t &llocal_newly_troubled) {
+          const auto &coords = mu0_cons_pack.GetCoords(b);
+          const auto &mu0_cons = mu0_cons_pack(b);
+          Real new_cons[NVAR];
+          // Update all variables
+          for (auto v = 0; v < NVAR; v++) {
+            new_cons[v] =
+                gam0 * mu0_cons(v, k, j, i) + gam1 * mu1_cons_pack(b, v, k, j, i) +
+                beta_dt *
+                    parthenon::Update::FluxDivHelper(v, k, j, i, ndim, coords, mu0_cons);
+          }
+
+          // Update magnetic field (CT-Contact) and put it in new_cons[IB1:IB3]
+          Hydro::CTMHD::PredictCTStageConserved(
+            mu0_Bface_pack(b), mu1_Bface_pack(b),
+            coords, ndim,
+            k, j, i,
+            gam0, gam1,
+            beta_dt,
+            correct_ct_energy,
+            new_cons);
+          if (ct_fofc_diagnostics){
+            for (int v = 0; v < NVAR; ++v){
+              trial_pack(b, v, k, j, i) = new_cons[v];
+            }
+          }
+
+          const bool was_troubled =
+              troubled_pack(b, 0, k, j, i) != 0.0;
+
+          const bool invalid =
+              MarkCTTroubledState(new_cons,
+                                  troubled_pack(b, 0, k, j, i));
+
+          if (invalid) {
+            ++llocal_invalid;
+            if (!was_troubled) {
+              ++llocal_newly_troubled;
+            }
+          }
+
+        },
+        Kokkos::Sum<std::int64_t>(counts.invalid_cells),
+        Kokkos::Sum<std::int64_t>(counts.newly_troubled_cells));
+
+  return counts;
 }
 
 namespace {
@@ -1357,85 +1450,208 @@ TaskStatus TestCTFallbackReplacement(MeshData<Real> *md, const int stage) {
   return TaskStatus::complete;
 }
 
+namespace {
+
+// Analytic synthetic states, independent of the production admissibility helper.
+// Four disjoint cell groups are encoded as bits; A=1, B=2, all=15.
+KOKKOS_INLINE_FUNCTION
+Real CTCountTestState(const int n, const std::int64_t cell, const int bad_mask,
+                      const Real nan, const Real inf) {
+  const bool bad = (bad_mask & (1 << (cell % 4))) != 0;
+  if (bad) {
+    const int kind = cell % 6;
+    if (n == IDN && kind == 0) return 0.0;
+    if (n == IDN && kind == 1) return -1.0;
+    if (n == IEN && kind == 2) return 0.0;
+    if (n == IEN && kind == 3) return -1.0;
+    if (n == IM1 && kind == 4) return nan;
+    if (n == IM2 && kind == 5) return inf;
+  }
+  return n == IDN ? 1.0 : (n == IEN ? 2.0 : 0.0);
+}
+
+} // namespace
+
+TaskStatus TestCTTrialCounts(MeshData<Real> *md, const int stage) {
+  PARTHENON_REQUIRE(md->NumBlocks() == 1,
+                    "CT count diagnostic requires single-block MeshData.");
+  auto pmb = md->GetBlockData(0)->GetBlockSharedPointer();
+  PARTHENON_REQUIRE(pmb->pmy_mesh->nbtotal == 1 && !pmb->pmy_mesh->multilevel,
+                    "CT count diagnostic requires a uniform single block.");
+  const auto ib = md->GetBoundsI(IndexDomain::interior);
+  const auto jb = md->GetBoundsJ(IndexDomain::interior);
+  const auto kb = md->GetBoundsK(IndexDomain::interior);
+  const int nx = ib.e - ib.s + 1, ny = jb.e - jb.s + 1;
+  const std::int64_t cells = static_cast<std::int64_t>(nx) * ny * (kb.e - kb.s + 1);
+  const Real nan = std::numeric_limits<Real>::quiet_NaN();
+  const Real inf = std::numeric_limits<Real>::infinity();
+  const std::vector<std::string> fields = {"cons", "Bface", "ct_fofc_troubled",
+                                           "ct_fofc_trial"};
+  // From MeshBlock, not a stage copy: OneCopy must not alias the live solution.
+  const std::string name0 = "ct_count_test_0", name1 = "ct_count_test_1";
+  auto block0 = pmb->meshblock_data.Add(name0, pmb, fields);
+  auto block1 = pmb->meshblock_data.Add(name1, pmb, fields);
+  MeshData<Real> state0(name0), state1(name1);
+  state0.Initialize(parthenon::BlockList_t{pmb}, pmb->pmy_mesh);
+  state1.Initialize(parthenon::BlockList_t{pmb}, pmb->pmy_mesh);
+  PARTHENON_REQUIRE(state0.GetBlockData(0) == block0 && state1.GetBlockData(0) == block1,
+                    "CT count diagnostic scratch container mismatch.");
+  const auto flux_name = block0->Get("cons").metadata().GetFluxName();
+  const auto emf_name = block0->Get("Bface").metadata().GetFluxName();
+  for (const auto &name : std::vector<std::string>{"cons", "Bface", flux_name, emf_name,
+                                                   "ct_fofc_troubled", "ct_fofc_trial"}) {
+    const auto a = block0->Get(name).data;
+    const auto b = block1->Get(name).data;
+    const auto live = md->GetBlockData(0)->Get(name).data;
+    PARTHENON_REQUIRE(a.data() != b.data() && a.data() != live.data() &&
+                          b.data() != live.data(),
+                      "CT count diagnostic unexpectedly aliases state storage.");
+    Kokkos::deep_copy(a, Real(0.0));
+    Kokkos::deep_copy(b, Real(0.0));
+  }
+  using TestArray = decltype(block0->Get("cons").data);
+  const std::vector<TestArray> inputs = {
+      block0->Get("cons").data,    block1->Get("cons").data,
+      block0->Get("Bface").data,   block1->Get("Bface").data,
+      block0->Get(flux_name).data, block1->Get(flux_name).data,
+      block0->Get(emf_name).data,  block1->Get(emf_name).data};
+  auto cons = block0->PackVariables(std::vector<std::string>{"cons"});
+  // Check entire logical allocations, not just interiors; do not assume a
+  // contiguous layout. role=0 is the seeded input, role=8 is persistent flags.
+  auto check_array = [&](const TestArray data, const int role, const int bad_mask,
+                         const int flag_mask) {
+    Kokkos::Array<int, 7> dims;
+    for (int q = 0; q < 7; ++q)
+      dims[q] = data.GetDim(q + 1);
+    std::int64_t bad = 0;
+    Kokkos::parallel_reduce(
+        "CheckCTCountTestArray",
+        Kokkos::RangePolicy<DevExecSpace, Kokkos::IndexType<std::int64_t>>(0,
+                                                                           data.size()),
+        KOKKOS_LAMBDA(const std::int64_t linear, std::int64_t &mismatches) {
+          auto remaining = linear;
+          int x[7];
+          for (int q = 0; q < 7; ++q) {
+            x[q] = remaining % dims[q];
+            remaining /= dims[q];
+          }
+          const int i = x[0], j = x[1], k = x[2];
+          const bool interior =
+              i >= ib.s && i <= ib.e && j >= jb.s && j <= jb.e && k >= kb.s && k <= kb.e;
+          Real expected = 0.0;
+          if (interior) {
+            const std::int64_t cell =
+                (static_cast<std::int64_t>(k - kb.s) * ny + j - jb.s) * nx + i - ib.s;
+            if (role == 0) expected = CTCountTestState(x[3], cell, bad_mask, nan, inf);
+            if (role == 8) expected = (flag_mask & (1 << (cell % 4))) ? 1.0 : 0.0;
+          }
+          const Real actual = data(x[6], x[5], x[4], x[3], x[2], x[1], x[0]);
+          // NaNs deliberately injected into the input must remain NaNs.
+          if (!(actual == expected || (Kokkos::isnan(actual) && Kokkos::isnan(expected))))
+            ++mismatches;
+        },
+        Kokkos::Sum<std::int64_t>(bad));
+    return bad;
+  };
+  struct Case {
+    const char *name;
+    int bad_mask;
+    bool reset;
+  };
+  const std::array<Case, 10> cases = {{{"valid", 0, true},
+                                       {"first_A", 1, false},
+                                       {"repeat_A", 1, false},
+                                       {"recover_A", 0, false},
+                                       {"new_B", 2, false},
+                                       {"repeat_union", 3, false},
+                                       {"reset_union", 3, true},
+                                       {"expand_all", 15, false},
+                                       {"recover_all", 0, false},
+                                       {"reset_valid", 0, true}}};
+  bool all_passed = true;
+  int retained_flags = 0;
+  for (const auto &test : cases) {
+    const int bad_mask = test.bad_mask;
+    std::int64_t reset_bad = 0;
+    if (test.reset) {
+      ResetCTTroubledFlags(&state0);
+      retained_flags = 0;
+      reset_bad = check_array(block0->Get("ct_fofc_troubled").data, 8, 0, 0);
+    }
+    Kokkos::deep_copy(block0->Get("cons").data, Real(0.0));
+    parthenon::par_for(
+        DEFAULT_LOOP_PATTERN, "SeedCTCountTestState", DevExecSpace(), kb.s, kb.e, jb.s,
+        jb.e, ib.s, ib.e, KOKKOS_LAMBDA(const int k, const int j, const int i) {
+          const std::int64_t cell =
+              (static_cast<std::int64_t>(k - kb.s) * ny + j - jb.s) * nx + i - ib.s;
+          for (int n = 0; n <= IB3; ++n)
+            cons(n, k, j, i) = CTCountTestState(n, cell, bad_mask, nan, inf);
+        });
+    Kokkos::fence();
+    std::int64_t expected_bad = 0, expected_new = 0;
+    // Independent host counting of the prescribed sets, not admissibility calls.
+    for (std::int64_t cell = 0; cell < cells; ++cell) {
+      const int bit = 1 << (cell % 4);
+      if (bad_mask & bit) {
+        ++expected_bad;
+        if (!(retained_flags & bit)) ++expected_new;
+      }
+    }
+    const auto counts = EvaluateCTTrialState(&state0, &state1, 1.0, 0.0, 0.0);
+    Kokkos::fence();
+    retained_flags |= bad_mask;
+    const auto flag_bad =
+        check_array(block0->Get("ct_fofc_troubled").data, 8, 0, retained_flags);
+    std::int64_t input_bad = 0;
+    for (int role = 0; role < inputs.size(); ++role)
+      input_bad += check_array(inputs[role], role, bad_mask, 0);
+    const int count_bad = (counts.invalid_cells != expected_bad) +
+                          (counts.newly_troubled_cells != expected_new);
+    const bool passed =
+        count_bad == 0 && reset_bad == 0 && flag_bad == 0 && input_bad == 0;
+    all_passed = all_passed && passed;
+    std::cout << "[CT trial count test] rank=" << parthenon::Globals::my_rank
+              << " stage=" << stage << " ndim=" << pmb->pmy_mesh->ndim
+              << " case=" << test.name << " invalid_cells=" << counts.invalid_cells
+              << " expected_invalid=" << expected_bad
+              << " newly_troubled_cells=" << counts.newly_troubled_cells
+              << " expected_new=" << expected_new << " count_mismatches=" << count_bad
+              << " reset_mismatches=" << reset_bad << " flag_mismatches=" << flag_bad
+              << " input_mismatches=" << input_bad
+              << " status=" << (passed ? "PASS" : "FAIL") << std::endl;
+  }
+  PARTHENON_REQUIRE(all_passed, "CT trial evaluator count/flag diagnostic failed.");
+  return TaskStatus::complete;
+}
+
 TaskStatus FirstOrderFluxCorrectCT(MeshData<Real> *mu0, MeshData<Real> *mu1,
                                    const Real gam0, const Real gam1, const Real beta_dt) {
-  // Predict the source-free FV/CT stage without modifying
-  // conserved variables, staggered fields, face fluxes or edge EMFs.
+
+  const auto counts =
+      EvaluateCTTrialState(mu0, mu1, gam0, gam1, beta_dt);
+
   auto pmb = mu0->GetBlockData(0)->GetBlockPointer();
-  IndexRange ib = pmb->cellbounds.GetBoundsI(IndexDomain::interior);
-  IndexRange jb = pmb->cellbounds.GetBoundsJ(IndexDomain::interior);
-  IndexRange kb = pmb->cellbounds.GetBoundsK(IndexDomain::interior);
-
-  const auto &mu0_cons_pack =
-      mu0->PackVariablesAndFluxes(std::vector<std::string>{"cons"});
-  const auto &mu1_cons_pack = mu1->PackVariables(std::vector<std::string>{"cons"});
-
-  const auto &mu0_Bface_pack =
-      mu0->PackVariablesAndFluxes(std::vector<std::string>{"Bface"});
-  const auto &mu1_Bface_pack =
-      mu1->PackVariablesAndFluxes(std::vector<std::string>{"Bface"});
   auto pkg = pmb->packages.Get("Hydro");
 
-  const auto &trial_pack = mu0->PackVariables(std::vector<std::string>{"ct_fofc_trial"});
+  if (pkg->Param<bool>("ct_fofc_diagnostics")) {
+    const auto ib = mu0->GetBoundsI(IndexDomain::interior);
+    const auto jb = mu0->GetBoundsJ(IndexDomain::interior);
+    const auto kb = mu0->GetBoundsK(IndexDomain::interior);
 
-  const auto &troubled_pack =
-      mu0->PackVariables(std::vector<std::string>{"ct_fofc_troubled"});
+    const std::int64_t num_cells =
+        static_cast<std::int64_t>(mu0->NumBlocks()) *
+        (kb.e - kb.s + 1) *
+        (jb.e - jb.s + 1) *
+        (ib.e - ib.s + 1);
 
-  const bool correct_ct_energy = pkg->Param<bool>("ct_energy_correction");
-
-  const int ndim = pmb->pmy_mesh->ndim;
-
-  constexpr int NVAR = IB3 + 1; // Eight physical CT-MHD components, no GLM psi.
-  std::int64_t num_bad = 0;
-
-    Kokkos::parallel_reduce(
-        "DiagnoseCTTrialState",
-        Kokkos::MDRangePolicy<Kokkos::Rank<4>>(
-            DevExecSpace(), {0, kb.s, jb.s, ib.s},
-            {mu0_cons_pack.GetDim(5), kb.e + 1, jb.e + 1, ib.e + 1},
-            {1, 1, 1, ib.e + 1 - ib.s}),
-        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i,
-                      std::int64_t &lnum_bad) {
-          const auto &coords = mu0_cons_pack.GetCoords(b);
-          const auto &mu0_cons = mu0_cons_pack(b);
-          Real new_cons[NVAR];
-          for (auto v = 0; v < NVAR; v++) {
-            new_cons[v] =
-                gam0 * mu0_cons(v, k, j, i) + gam1 * mu1_cons_pack(b, v, k, j, i) +
-                beta_dt *
-                    parthenon::Update::FluxDivHelper(v, k, j, i, ndim, coords, mu0_cons);
-          }
-
-          // Update magnetic field and put it in new_cons[IB1:IB3]
-          Hydro::CTMHD::PredictCTStageConserved(
-            mu0_Bface_pack(b), mu1_Bface_pack(b),
-            coords, ndim,
-            k, j, i,
-            gam0, gam1,
-            beta_dt,
-            correct_ct_energy,
-            new_cons);
-
-          for (int v = 0; v < NVAR; ++v){
-            trial_pack(b, v, k, j, i) = new_cons[v];
-          }
-
-          // helper to check dens or thermal energy
-          // is negative or nan
-          if (MarkCTTroubledState(new_cons, troubled_pack(b, 0, k, j, i))) {
-            ++lnum_bad;
-          }
-          
-
-        },
-        Kokkos::Sum<std::int64_t>(num_bad));
-
-  const std::int64_t num_cells =
-      static_cast<std::int64_t>(mu0_cons_pack.GetDim(5)) * (kb.e - kb.s + 1) *
-      (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
-  std::cout << "[CT trial diagnostic] rank=" << parthenon::Globals::my_rank
-            << " local_pack_cells=" << num_cells << " invalid_trial_cells=" << num_bad
-            << std::endl;
+    std::cout << "[CT trial diagnostic] rank="
+              << parthenon::Globals::my_rank
+              << " local_pack_cells=" << num_cells
+              << " invalid_trial_cells=" << counts.invalid_cells
+              << " newly_troubled_cells="
+              << counts.newly_troubled_cells
+              << std::endl;
+  }
 
   return TaskStatus::complete;
 }

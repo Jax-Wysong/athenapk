@@ -13,6 +13,8 @@
 // AthenaPK headers
 #include "../../main.hpp"
 
+#include <cstdint>
+
 using namespace parthenon::package::prelude;
 
 namespace Hydro::CTMHD {
@@ -51,6 +53,15 @@ TaskStatus SelectCTFallbackEdges(MeshData<Real> *md);
 
 TaskStatus ApplySelectedCTFallback(MeshData<Real> *md);
 
+struct CTTrialCounts {
+  std::int64_t invalid_cells = 0;
+  std::int64_t newly_troubled_cells = 0;
+};
+
+CTTrialCounts EvaluateCTTrialState(
+    MeshData<Real> *mu0, MeshData<Real> *mu1,
+    const Real gam0, const Real gam1, const Real beta_dt);
+
 // Fill one flag ghost layer from interior periodic images, including corners.
 // Restricted to one uniform block with periodic boundaries in active directions.
 TaskStatus FillSelfPeriodicCTTroubledFlags(MeshData<Real> *md);
@@ -64,8 +75,12 @@ TaskStatus TestCTFaceSelections(MeshData<Real> *md, const int stage);
 // Synthetic replacement checks in independent storage; no live flux writes.
 TaskStatus TestCTFallbackReplacement(MeshData<Real> *md, const int stage);
 
+// Synthetic evaluator counts/flag lifecycle; only independent scratch states.
+TaskStatus TestCTTrialCounts(MeshData<Real> *md, const int stage);
+
 // Single-block flux/EMF diagnostic: coverage/reference and production preservation.
 TaskStatus DiagnoseLowOrderFluxesCT(MeshData<Real> *md, const int stage);
+
 
 } // namespace Hydro::CTMHD
 
